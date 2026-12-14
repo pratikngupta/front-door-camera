@@ -19,6 +19,13 @@ def test_unlocked_samples():
     assert all(classify_lock(read_sample(p)) == "unlocked" for p in paths)
 
 
+def test_dusk_unlocked_frame_is_not_misread_as_locked():
+    # Dusk drops wall brightness to ~55; with the old DARK_MAX=70 the wall
+    # merged with the housing and the window glare read as a horizontal
+    # sticker, falsely reporting "locked" while the door was unlocked.
+    assert classify_lock(read_sample("image/dusk-unlocked.jpg")) == "unlocked"
+
+
 def test_occluded_is_unknown():
     frame = np.full((1080, 1920, 3), 255, np.uint8)
     assert classify_lock(frame) == "unknown"

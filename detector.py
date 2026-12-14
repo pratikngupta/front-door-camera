@@ -12,8 +12,14 @@ import numpy as np
 # ROI around the lock, calibrated from 2026-12-14 stills (x, y, w, h @1920x1080)
 DEFAULT_ROI = (620, 520, 460, 330)
 
-DARK_MAX = 70  # housing/knob are near-black
-BRIGHT_MIN = 120  # sticker is white (glows even brighter under IR)
+# Housing is near-black in every light (median 5-6); the wall drops to
+# ~55 at dusk but never near the housing, so a tight threshold keeps the
+# wall from merging into the housing blob.
+DARK_MAX = 30
+# Sticker is white: ~75-107 at dusk, ~133+ in day, brighter under IR.
+# Glare rims at housing edges (65-120) are handled by keeping only the
+# largest connected component below.
+BRIGHT_MIN = 65
 MIN_HOUSING_AREA = 800
 MIN_STICKER_AREA = 30
 LOCKED_WHEN = "horizontal"
@@ -55,7 +61,13 @@ def classify_lock(img: np.ndarray, roi: tuple[int, int, int, int] | None = None)
     if bw <= 0 or bh <= 0:
         return "unknown"
     sticker = (gray[by : by + bh, bx : bx + bw] > BRIGHT_MIN).astype(np.uint8) * 255
-    pts = cv2.findNonZero(sticker)
+    n_cc, labels, stats, _ = cv2.connectedComponentsWithStats(sticker, connectivity=8)
+    if n_cc <= 1:
+        return "unknown"
+    # Keep only the largest bright component: the sticker, not the thin
+    # glare rims that low thresholds pick up at the housing edges.
+    biggest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    pts = cv2.findNonZero((labels == biggest).astype(np.uint8) * 255)
     if pts is None or len(pts) < MIN_STICKER_AREA:
         return "unknown"
 
