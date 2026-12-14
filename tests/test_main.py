@@ -80,7 +80,7 @@ def test_discovery_configs_include_diagnostic_sensors_and_preview_camera():
         p = json.loads(cfgs[f"homeassistant/sensor/{uid}/config"])
         assert p["state_topic"].startswith("front_door/lock/diag/")
         assert p["device"]["identifiers"] == ["front_door_lock_sensor"]
-    cam = json.loads(cfgs["homeassistant/camera/front_door_lock_preview"] + "/config")
+    cam = json.loads(cfgs["homeassistant/camera/front_door_lock_preview/config"])
     assert cam["topic"] == "front_door/lock/image"
     assert cam["content_type"] == "image/jpeg"
     score = json.loads(cfgs["homeassistant/sensor/front_door_lock_match_score/config"])
