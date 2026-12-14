@@ -70,7 +70,11 @@ def main() -> None:
     user = get_env("MQTT_USER")
     password = get_env("MQTT_PASSWORD")
 
-    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="front-door-lock")
+    # paho 2.x requires CallbackAPIVersion; its bundled stubs don't re-export it
+    client = mqtt.Client(
+        mqtt.CallbackAPIVersion.VERSION2,  # pyright: ignore[reportPrivateImportUsage]
+        client_id="front-door-lock",
+    )
     client.will_set(AVAIL_TOPIC, payload="offline", qos=1, retain=True)
     if user:
         client.username_pw_set(user, password or "")
