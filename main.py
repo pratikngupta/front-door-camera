@@ -83,7 +83,16 @@ def main() -> None:
                    json.dumps(discovery_payload()), qos=1, retain=True)
         _c.publish(AVAIL_TOPIC, "online", qos=1, retain=True)
 
+    def on_log(_c, _u, level, buf):
+        if level >= logging.WARNING:  # paho passes logging-level ints
+            log.warning("mqtt: %s", buf)
+
     client.on_connect = on_connect
+    client.on_log = on_log
+    log.info(
+        "config: broker=%s port=%s url=%s poll=%ss roi=%s",
+        broker, get_env("MQTT_PORT", "1883"), snapshot_url, poll, roi,
+    )
     client.connect(broker, int(get_env("MQTT_PORT", "1883") or 1883), 60)
     client.loop_start()
 
