@@ -164,7 +164,7 @@ def fetch_snapshot(url: str) -> np.ndarray | None:
         r = requests.get(url, timeout=10)
         r.raise_for_status()
         return cv2.imdecode(np.frombuffer(r.content, np.uint8), cv2.IMREAD_COLOR)
-    except Exception as e:  # network/HTTP/decode errors are unknown, not fatal
+    except Exception as e:  # noqa: BLE001 — any fetch failure is unknown, not fatal
         log.warning("snapshot fetch failed: %s", e)
         return None
 

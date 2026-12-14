@@ -48,7 +48,7 @@ def sticker_patch(gray: np.ndarray) -> np.ndarray:
     _, bx, by, bw, bh = hb
     inner = gray[by + 3:by + bh - 3, bx + 3:bx + bw - 3]
     mask = (inner > 65).astype(np.uint8) * 255
-    n, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    n, _labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
     if n <= 1:
         raise SystemExit("no bright sticker found inside housing")
     i = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
