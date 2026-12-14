@@ -45,6 +45,11 @@ def discovery_payload() -> dict:
             }
         ],
         "icon": "mdi:lock",
+        "device": {
+            "identifiers": ["front_door_lock_sensor"],
+            "name": "Front Door Lock",
+            "suggested_area": "Hallway",
+        },
     }
 
 

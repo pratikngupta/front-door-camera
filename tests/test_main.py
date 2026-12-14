@@ -21,3 +21,10 @@ def test_discovery_payload_has_ha_required_keys():
     assert p["availability"][0]["topic"] == "front_door/lock/availability"
     assert p["availability"][0]["payload_available"] == "online"
     assert p["availability"][0]["payload_not_available"] == "offline"
+
+
+def test_discovery_payload_groups_entity_under_a_device():
+    p = discovery_payload()
+    assert p["device"]["identifiers"] == ["front_door_lock_sensor"]
+    assert p["device"]["name"] == "Front Door Lock"
+    assert p["device"]["suggested_area"] == "Hallway"
