@@ -1,17 +1,17 @@
 # Front Door Lock Sensor
 
 Tiny service that decides whether the front door is locked from a camera
-snapshot and publishes it to Home Assistant as an MQTT-discovered binary
-sensor.
+snapshot and publishes it to Home Assistant as an MQTT-discovered `lock`
+entity.
 
 How it works: a Tapo camera (snapshot endpoint via the Scrypted webhook URL)
 watches the door. A white sticker on the lock reads **horizontal = locked**
 and **vertical = unlocked** (verified 2026-12-14 against the live door). Each
 poll the service fetches the snapshot, locates the dark lock housing in a
 fixed region, measures the sticker's orientation, debounces (two agreeing
-readings), and publishes a retained `Front Door Locked` binary sensor
-(on = locked). If the sticker can't be read (occlusion, camera moved, glare),
-the sensor shows *unavailable* instead of guessing.
+readings), and publishes a retained `lock.front_door_lock` entity
+(locked / unlocked). If the sticker can't be read (occlusion, camera moved,
+glare), the entity shows *unavailable* instead of guessing.
 
 ## Run
 
@@ -24,9 +24,12 @@ docker compose up -d --build
 
 ## Home Assistant
 
-With the MQTT integration pointed at the same broker, the sensor
-`binary_sensor.front_door_locked` ("Front Door Locked") appears
-automatically via MQTT discovery. State **on = locked**.
+With the MQTT integration pointed at the same broker, the entity
+`lock.front_door_lock` ("Front Door Lock") appears automatically via MQTT
+discovery, under a *Front Door Lock* device in the Hallway area. States:
+**locked** / **unlocked** / unavailable. (Upgrading from the old binary-sensor
+version removes `binary_sensor.front_door_locked` automatically via a
+discovery tombstone.)
 
 The same discovery creates a **Check Lock Now** button
 (`button.front_door_lock_check`) under the *Front Door Lock* device: pressing

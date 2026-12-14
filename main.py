@@ -16,6 +16,7 @@ from state import LockStateMachine
 STATE_TOPIC = "front_door/lock/state"
 AVAIL_TOPIC = "front_door/lock/availability"
 CHECK_TOPIC = "front_door/lock/check"
+COMMAND_TOPIC = "front_door/lock/set"
 
 log = logging.getLogger("front_door_lock")
 
@@ -32,12 +33,17 @@ def parse_roi(raw: str | None) -> tuple[int, int, int, int]:
 
 
 def discovery_payload() -> dict:
+    """HA MQTT *lock* platform config; command_topic is required by HA."""
     return {
-        "name": "Front Door Locked",
+        "name": "Front Door Lock",
         "unique_id": "front_door_lock",
         "state_topic": STATE_TOPIC,
-        "payload_on": "locked",
-        "payload_off": "unlocked",
+        "command_topic": COMMAND_TOPIC,
+        # our state topic publishes lowercase payloads
+        "state_locked": "locked",
+        "state_unlocked": "unlocked",
+        "payload_lock": "LOCK",
+        "payload_unlock": "UNLOCK",
         "availability": [
             {
                 "topic": AVAIL_TOPIC,
@@ -76,6 +82,17 @@ def button_payload() -> dict:
     }
 
 
+def discovery_configs(prefix: str) -> list[tuple[str, str]]:
+    """Discovery topics to (re)publish on connect. The empty binary-sensor
+    config is a tombstone that removes the stale entity from HA after the
+    binary-sensor -> lock platform switch."""
+    return [
+        (f"{prefix}/lock/front_door_lock/config", json.dumps(discovery_payload())),
+        (f"{prefix}/button/front_door_lock_check/config", json.dumps(button_payload())),
+        (f"{prefix}/binary_sensor/front_door_lock/config", ""),
+    ]
+
+
 def fetch_snapshot(url: str) -> np.ndarray | None:
     try:
         r = requests.get(url, timeout=10)
@@ -105,8 +122,10 @@ def run_check(
         log.info("reading unknown -> unavailable")
     else:
         client.publish(AVAIL_TOPIC, "online", qos=1, retain=True)
+        # republish the current reading every cycle so a freshly created HA
+        # entity (or one that missed a retained delivery) self-heals
+        client.publish(STATE_TOPIC, reading, qos=1, retain=True)
         if new_state:
-            client.publish(STATE_TOPIC, new_state, qos=1, retain=True)
             log.info("state -> %s", new_state)
         else:
             log.info("reading %s (no change)", reading)
@@ -121,7 +140,7 @@ def main() -> None:
     snapshot_url = get_env("SCRYPTED_WEBHOOK_URL")
     if not broker or not snapshot_url:
         raise SystemExit("MQTT_BROKER and SCRYPTED_WEBHOOK_URL are required")
-    prefix = get_env("MQTT_DISCOVERY_PREFIX", "homeassistant")
+    prefix = get_env("MQTT_DISCOVERY_PREFIX", "homeassistant") or "homeassistant"
     poll = int(get_env("POLL_SECONDS", "60") or 60)
     roi = parse_roi(get_env("LOCK_ROI"))
     user = get_env("MQTT_USER")
@@ -143,24 +162,24 @@ def main() -> None:
                 "MQTT connection refused (reason %s); check broker/credentials", reason
             )
             return
-        _c.publish(
-            f"{prefix}/binary_sensor/front_door_lock/config",
-            json.dumps(discovery_payload()),
-            qos=1,
-            retain=True,
-        )
-        _c.publish(
-            f"{prefix}/button/front_door_lock_check/config",
-            json.dumps(button_payload()),
-            qos=1,
-            retain=True,
-        )
+        for topic, payload in discovery_configs(prefix):
+            _c.publish(topic, payload, qos=1, retain=True)
         _c.subscribe(CHECK_TOPIC, qos=1)
+        _c.subscribe(COMMAND_TOPIC, qos=1)
         _c.publish(AVAIL_TOPIC, "online", qos=1, retain=True)
 
     def on_message(_c, _u, msg):
-        if msg.topic == CHECK_TOPIC and msg.payload.strip() == b"CHECK":
+        payload = msg.payload.strip()
+        if msg.topic == CHECK_TOPIC and payload == b"CHECK":
             log.info("on-demand check requested")
+            run_check(client, sm, snapshot_url, roi)
+        elif msg.topic == COMMAND_TOPIC:
+            # observation-only: we cannot actuate the lock, but confirm the
+            # command with a fresh reading so HA never waits for a stale state
+            log.info(
+                "lock command %r received; actuation unsupported, refreshing",
+                payload,
+            )
             run_check(client, sm, snapshot_url, roi)
 
     def on_log(_c, _u, level, buf):

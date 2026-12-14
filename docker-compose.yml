@@ -1,5 +1,6 @@
 services:
   front-door-lock:
+    container_name: front_door_lock
     build: .
     env_file: .env
     restart: unless-stopped
