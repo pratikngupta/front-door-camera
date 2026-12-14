@@ -28,6 +28,10 @@ With the MQTT integration pointed at the same broker, the sensor
 `binary_sensor.front_door_locked` ("Front Door Locked") appears
 automatically via MQTT discovery. State **on = locked**.
 
+The same discovery creates a **Check Lock Now** button
+(`button.front_door_lock_check`) under the *Front Door Lock* device: pressing
+it triggers an immediate snapshot check instead of waiting for the next poll.
+
 ## Configuration (env)
 
 - `MQTT_BROKER`, `MQTT_PORT`, `MQTT_USER`, `MQTT_PASSWORD`
