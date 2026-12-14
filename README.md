@@ -24,12 +24,17 @@ docker compose up -d --build
 
 ## Home Assistant
 
-With the MQTT integration pointed at the same broker, the entity
-`lock.front_door_lock` ("Front Door Lock") appears automatically via MQTT
-discovery, under a *Front Door Lock* device in the Hallway area. States:
-**locked** / **unlocked** / unavailable. (Upgrading from the old binary-sensor
-version removes `binary_sensor.front_door_locked` automatically via a
-discovery tombstone.)
+With the MQTT integration pointed at the same broker, a **Front Door Lock**
+lock entity appears automatically via MQTT discovery, under a *Front Door
+Lock* device in the Hallway area. States: **locked** / **unlocked** /
+unavailable. (Upgrading from the old binary-sensor version removes
+`binary_sensor.front_door_locked` automatically via a discovery tombstone.)
+
+The same device also carries diagnostics for spotting bad reads: **Orientation**,
+**Sticker Pixels**, **Housing Pixels** and **Inference Time** sensors, plus a
+**Lock View** camera showing the annotated ROI — housing box in green, sticker
+pixels in red, the reading in yellow — refreshed on every check, so a misread
+can be eyeballed in HA.
 
 The same discovery creates a **Check Lock Now** button
 (`button.front_door_lock_check`) under the *Front Door Lock* device: pressing

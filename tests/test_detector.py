@@ -1,7 +1,7 @@
 import cv2
 import numpy as np
 
-from detector import classify_lock
+from detector import DEFAULT_ROI, analyze, classify_lock
 
 
 def read_sample(path: str) -> np.ndarray:
@@ -17,6 +17,27 @@ def test_locked_sample():
 def test_unlocked_samples():
     paths = ("image/unlocked-annoted.jpeg", "image/unlocked.jpeg")
     assert all(classify_lock(read_sample(p)) == "unlocked" for p in paths)
+
+
+def test_analyze_returns_diagnostics_and_annotated_crop():
+    res = analyze(read_sample("image/dusk-unlocked.jpg"))
+    assert res["reading"] == "unlocked"
+    assert res["orientation"] == "vertical"
+    assert res["housing_px"] > 0
+    assert res["sticker_px"] >= 30
+    assert res["inference_ms"] > 0
+    _, _, w, h = DEFAULT_ROI
+    assert res["annotated"].shape == (h, w, 3)
+
+
+def test_night_frame_selects_real_housing_not_window_pane():
+    # At night a dark window pane out-sizes the housing in the "largest dark
+    # blob" pick; the housing must be chosen as the blob that carries the
+    # white sticker.
+    res = analyze(read_sample("image/night-frame.jpg"))
+    assert res["reading"] in ("locked", "unlocked")
+    assert res["housing_box"] is not None
+    assert res["housing_box"][0] == 240  # the real housing's x, not the pane's
 
 
 def test_dusk_unlocked_frame_is_not_misread_as_locked():

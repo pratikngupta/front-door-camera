@@ -10,13 +10,28 @@ import paho.mqtt.client as mqtt
 import requests
 
 from config import get_env
-from detector import DEFAULT_ROI, classify_lock
+from detector import DEFAULT_ROI, analyze
 from state import LockStateMachine
 
 STATE_TOPIC = "front_door/lock/state"
 AVAIL_TOPIC = "front_door/lock/availability"
 CHECK_TOPIC = "front_door/lock/check"
 COMMAND_TOPIC = "front_door/lock/set"
+
+DIAG_PREFIX = "front_door/lock/diag"
+ORIENTATION_TOPIC = f"{DIAG_PREFIX}/orientation"
+STICKER_PX_TOPIC = f"{DIAG_PREFIX}/sticker_px"
+HOUSING_PX_TOPIC = f"{DIAG_PREFIX}/housing_px"
+INFERENCE_MS_TOPIC = f"{DIAG_PREFIX}/inference_ms"
+IMAGE_TOPIC = "front_door/lock/image"
+
+AVAILABILITY = [
+    {
+        "topic": AVAIL_TOPIC,
+        "payload_available": "online",
+        "payload_not_available": "offline",
+    }
+]
 
 log = logging.getLogger("front_door_lock")
 
@@ -44,14 +59,19 @@ def discovery_payload() -> dict:
         "state_unlocked": "unlocked",
         "payload_lock": "LOCK",
         "payload_unlock": "UNLOCK",
-        "availability": [
-            {
-                "topic": AVAIL_TOPIC,
-                "payload_available": "online",
-                "payload_not_available": "offline",
-            }
-        ],
+        "availability": AVAILABILITY,
         "icon": "mdi:lock",
+        "device": device_block(),
+    }
+
+
+def camera_payload() -> dict:
+    return {
+        "name": "Lock View",
+        "unique_id": "front_door_lock_preview",
+        "topic": IMAGE_TOPIC,
+        "content_type": "image/jpeg",
+        "availability": AVAILABILITY,
         "device": device_block(),
     }
 
@@ -70,13 +90,7 @@ def button_payload() -> dict:
         "unique_id": "front_door_lock_check",
         "command_topic": CHECK_TOPIC,
         "payload_press": "CHECK",
-        "availability": [
-            {
-                "topic": AVAIL_TOPIC,
-                "payload_available": "online",
-                "payload_not_available": "offline",
-            }
-        ],
+        "availability": AVAILABILITY,
         "icon": "mdi:lock-check-outline",
         "device": device_block(),
     }
@@ -86,11 +100,71 @@ def discovery_configs(prefix: str) -> list[tuple[str, str]]:
     """Discovery topics to (re)publish on connect. The empty binary-sensor
     config is a tombstone that removes the stale entity from HA after the
     binary-sensor -> lock platform switch."""
-    return [
+    cfgs = [
         (f"{prefix}/lock/front_door_lock/config", json.dumps(discovery_payload())),
         (f"{prefix}/button/front_door_lock_check/config", json.dumps(button_payload())),
+        (
+            f"{prefix}/camera/front_door_lock_preview/config",
+            json.dumps(camera_payload()),
+        ),
+        # empty payload removes the stale binary-sensor entity from HA
         (f"{prefix}/binary_sensor/front_door_lock/config", ""),
     ]
+    for uid, extra in (
+        (
+            "front_door_lock_orientation",
+            {
+                "name": "Orientation",
+                "state_topic": ORIENTATION_TOPIC,
+                "icon": "mdi:axis-arrow",
+            },
+        ),
+        (
+            "front_door_lock_sticker_px",
+            {
+                "name": "Sticker Pixels",
+                "state_topic": STICKER_PX_TOPIC,
+                "unit_of_measurement": "px",
+                "state_class": "measurement",
+                "icon": "mdi:image-filter-center-focus",
+            },
+        ),
+        (
+            "front_door_lock_housing_px",
+            {
+                "name": "Housing Pixels",
+                "state_topic": HOUSING_PX_TOPIC,
+                "unit_of_measurement": "px",
+                "state_class": "measurement",
+                "icon": "mdi:image-filter-center-focus",
+            },
+        ),
+        (
+            "front_door_lock_inference_ms",
+            {
+                "name": "Inference Time",
+                "state_topic": INFERENCE_MS_TOPIC,
+                "unit_of_measurement": "ms",
+                "device_class": "duration",
+                "state_class": "measurement",
+                "icon": "mdi:timer-outline",
+            },
+        ),
+    ):
+        cfgs.append(
+            (
+                f"{prefix}/sensor/{uid}/config",
+                json.dumps(
+                    {
+                        **extra,
+                        "unique_id": uid,
+                        "availability": AVAILABILITY,
+                        "device": device_block(),
+                    }
+                ),
+            )
+        )
+    return cfgs
 
 
 def fetch_snapshot(url: str) -> np.ndarray | None:
@@ -110,13 +184,28 @@ def run_check(
     roi,
     *,
     fetcher=fetch_snapshot,
-    classifier=classify_lock,
+    analyzer=analyze,
 ) -> str:
-    """One snapshot -> classify -> publish; shared by the poll loop and the
-    on-demand check button."""
+    """One snapshot -> analyze -> publish; shared by the poll loop and the
+    on-demand check button. Also publishes the diagnostic sensors and the
+    annotated preview image so misreads can be eyeballed in HA."""
     img = fetcher(snapshot_url)
-    reading = classifier(img, roi) if img is not None else "unknown"
+    if img is None:
+        client.publish(AVAIL_TOPIC, "offline", qos=1, retain=True)
+        log.info("reading unknown -> unavailable")
+        return "unknown"
+    diag = analyzer(img, roi)
+    reading = diag["reading"]
     new_state = sm.feed(reading)  # unknown resets the debounce streak
+    client.publish(ORIENTATION_TOPIC, diag["orientation"], qos=1, retain=True)
+    client.publish(STICKER_PX_TOPIC, str(diag["sticker_px"]), qos=1, retain=True)
+    client.publish(HOUSING_PX_TOPIC, str(diag["housing_px"]), qos=1, retain=True)
+    client.publish(
+        INFERENCE_MS_TOPIC, f"{diag['inference_ms']:.1f}", qos=1, retain=True
+    )
+    ok, buf = cv2.imencode(".jpg", diag["annotated"])
+    if ok:
+        client.publish(IMAGE_TOPIC, buf.tobytes(), qos=1, retain=True)
     if reading == "unknown":
         client.publish(AVAIL_TOPIC, "offline", qos=1, retain=True)
         log.info("reading unknown -> unavailable")

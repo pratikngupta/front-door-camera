@@ -5,6 +5,11 @@ from main import (
     AVAIL_TOPIC,
     CHECK_TOPIC,
     COMMAND_TOPIC,
+    HOUSING_PX_TOPIC,
+    IMAGE_TOPIC,
+    INFERENCE_MS_TOPIC,
+    ORIENTATION_TOPIC,
+    STICKER_PX_TOPIC,
     STATE_TOPIC,
     button_payload,
     discovery_configs,
@@ -42,7 +47,9 @@ def test_discovery_payload_has_ha_required_keys():
     # our state topic publishes lowercase payloads
     assert p["state_locked"] == "locked"
     assert p["state_unlocked"] == "unlocked"
-    assert p["availability"][0]["topic"] == AVAIL_TOPIC == "front_door/lock/availability"
+    assert (
+        p["availability"][0]["topic"] == AVAIL_TOPIC == "front_door/lock/availability"
+    )
     assert p["availability"][0]["payload_available"] == "online"
     assert p["availability"][0]["payload_not_available"] == "offline"
 
@@ -60,6 +67,24 @@ def test_discovery_configs_tombstone_old_binary_sensor():
     assert "homeassistant/button/front_door_lock_check/config" in cfgs
     # empty payload removes the stale binary-sensor entity from HA
     assert cfgs["homeassistant/binary_sensor/front_door_lock/config"] == ""
+
+
+def test_discovery_configs_include_diagnostic_sensors_and_preview_camera():
+    import json
+
+    cfgs = dict(discovery_configs("homeassistant"))
+    for uid in (
+        "front_door_lock_orientation",
+        "front_door_lock_sticker_px",
+        "front_door_lock_housing_px",
+        "front_door_lock_inference_ms",
+    ):
+        p = json.loads(cfgs[f"homeassistant/sensor/{uid}/config"])
+        assert p["state_topic"].startswith("front_door/lock/diag/")
+        assert p["device"]["identifiers"] == ["front_door_lock_sensor"]
+    cam = json.loads(cfgs["homeassistant/camera/front_door_lock_preview/config"])
+    assert cam["topic"] == "front_door/lock/image"
+    assert cam["content_type"] == "image/jpeg"
 
 
 def test_button_payload_triggers_on_demand_check():
@@ -81,13 +106,33 @@ def test_run_check_republishes_state_even_without_change():
     c = FakeClient()
     sm = LockStateMachine()
     for _ in range(2):
-        run_check(c, sm, "unused", (0, 0, 1, 1),
-                  fetcher=lambda url: np.zeros((4, 4, 3), np.uint8),
-                  classifier=lambda img, roi: "locked")
+        run_check(
+            c,
+            sm,
+            "unused",
+            (0, 0, 1, 1),
+            fetcher=lambda url: np.zeros((4, 4, 3), np.uint8),
+            analyzer=fake_analyzer(),
+        )
     assert sum(1 for t, _ in c.published if t == STATE_TOPIC) == 2
 
 
-def test_run_check_publishes_state_when_classifier_reports():
+def fake_analyzer(reading="locked", orientation="horizontal"):
+    def _analyze(img, roi):
+        return {
+            "reading": reading,
+            "orientation": orientation,
+            "housing_px": 100,
+            "housing_box": (0, 0, 10, 10),
+            "sticker_px": 50,
+            "inference_ms": 1.23,
+            "annotated": np.zeros((8, 8, 3), np.uint8),
+        }
+
+    return _analyze
+
+
+def test_run_check_publishes_state_when_analyzer_reports():
     c = FakeClient()
     run_check(
         c,
@@ -95,7 +140,25 @@ def test_run_check_publishes_state_when_classifier_reports():
         "unused",
         (0, 0, 1, 1),
         fetcher=lambda url: np.zeros((4, 4, 3), np.uint8),
-        classifier=lambda img, roi: "locked",
+        analyzer=fake_analyzer(),
     )
     assert (STATE_TOPIC, "locked") in c.published
     assert (AVAIL_TOPIC, "online") in c.published
+
+
+def test_run_check_publishes_diagnostics_and_preview_image():
+    c = FakeClient()
+    run_check(
+        c,
+        LockStateMachine(),
+        "unused",
+        (0, 0, 1, 1),
+        fetcher=lambda url: np.zeros((4, 4, 3), np.uint8),
+        analyzer=fake_analyzer(orientation="vertical"),
+    )
+    assert (ORIENTATION_TOPIC, "vertical") in c.published
+    assert (STICKER_PX_TOPIC, "50") in c.published
+    assert (HOUSING_PX_TOPIC, "100") in c.published
+    assert (INFERENCE_MS_TOPIC, "1.2") in c.published
+    images = [p for t, p in c.published if t == IMAGE_TOPIC]
+    assert images and isinstance(images[0], (bytes, bytearray)) and len(images[0]) > 0
