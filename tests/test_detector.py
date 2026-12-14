@@ -1,7 +1,8 @@
 import cv2
 import numpy as np
+import pytest
 
-from detector import DEFAULT_ROI, analyze, classify_lock
+from detector import DEFAULT_ROI, analyze
 
 
 def read_sample(path: str) -> np.ndarray:
@@ -10,52 +11,66 @@ def read_sample(path: str) -> np.ndarray:
     return img
 
 
-def test_locked_sample():
-    assert classify_lock(read_sample("image/close-annoted.jpeg")) == "locked"
+def test_day_frames():
+    unlocked = analyze(read_sample("image/unlocked-annoted.jpeg"))
+    assert unlocked["reading"] == "unlocked"
+    assert unlocked["orientation"] == "horizontal"
+    locked = analyze(read_sample("image/close-annoted.jpeg"))
+    assert locked["reading"] == "locked"
+    assert locked["orientation"] == "vertical"
 
 
-def test_unlocked_samples():
-    paths = ("image/unlocked-annoted.jpeg", "image/unlocked.jpeg")
-    assert all(classify_lock(read_sample(p)) == "unlocked" for p in paths)
-
-
-def test_analyze_returns_diagnostics_and_annotated_crop():
-    res = analyze(read_sample("image/dusk-unlocked.jpg"))
-    assert res["reading"] == "unlocked"
-    assert res["orientation"] == "vertical"
-    assert res["housing_px"] > 0
-    assert res["sticker_px"] >= 30
-    assert res["inference_ms"] > 0
-    _, _, w, h = DEFAULT_ROI
-    assert res["annotated"].shape == (h, w, 3)
-
-
-def test_night_frame_selects_real_housing_not_window_pane():
-    # At night a dark window pane out-sizes the housing in the "largest dark
-    # blob" pick; the housing must be chosen as the blob that carries the
-    # white sticker.
-    res = analyze(read_sample("image/night-frame.jpg"))
-    assert res["reading"] in ("locked", "unlocked")
-    assert res["housing_box"] is not None
-    assert res["housing_box"][0] == 240  # the real housing's x, not the pane's
+def test_extra_unlocked_sample():
+    assert analyze(read_sample("image/unlocked.jpeg"))["reading"] == "unlocked"
 
 
 def test_dusk_unlocked_frame_is_not_misread_as_locked():
-    # Dusk drops wall brightness to ~55; with the old DARK_MAX=70 the wall
-    # merged with the housing and the window glare read as a horizontal
-    # sticker, falsely reporting "locked" while the door was unlocked.
-    assert classify_lock(read_sample("image/dusk-unlocked.jpg")) == "unlocked"
+    # Dusk drops wall brightness to ~55; luminance thresholds used to merge
+    # the wall with the housing and read glare as a horizontal sticker.
+    assert analyze(read_sample("image/dusk-unlocked.jpg"))["reading"] == "unlocked"
 
 
-def test_occluded_is_unknown():
-    frame = np.full((1080, 1920, 3), 255, np.uint8)
-    assert classify_lock(frame) == "unknown"
+def test_night_frame_reads_unlocked():
+    # The blob heuristic misread this as locked; the door was unlocked.
+    res = analyze(read_sample("image/night-frame.jpg"))
+    assert res["reading"] == "unlocked"
+    assert res["orientation"] == "horizontal"
+
+
+def test_brightness_invariance():
+    img = read_sample("image/dusk-unlocked.jpg")
+    for f in (2.0, 0.5):
+        shifted = np.clip(img.astype(np.float32) * f, 0, 255).astype(np.uint8)
+        assert analyze(shifted)["reading"] == "unlocked"
+
+
+def test_blank_roi_reads_unknown():
+    res = analyze(np.zeros((1080, 1920, 3), np.uint8))
+    assert res["reading"] == "unknown"
+    assert res["match_box"] is None
 
 
 def test_wrong_frame_geometry_is_unknown():
-    # 1280x720 frame with a fake lock in the region the clipped ROI crop
-    # would still see: without a geometry guard this classifies "locked".
+    # 1280x720 frame with a fake lock inside the clipped ROI crop: the
+    # template must not confidently read it.
     frame = np.full((720, 1280, 3), 255, np.uint8)
     frame[530:575, 862:942] = 0
     frame[545:553, 866:886] = 255
-    assert classify_lock(frame) == "unknown"
+    assert analyze(frame)["reading"] == "unknown"
+
+
+def test_analyze_contract():
+    res = analyze(read_sample("image/dusk-unlocked.jpg"))
+    assert res["inference_ms"] > 0
+    assert res["score"] == max(res["score_h"], res["score_v"])
+    _, _, w, h = DEFAULT_ROI
+    assert res["annotated"].shape == (h, w, 3)
+    assert res["match_box"] is not None
+
+
+def test_missing_templates_raise_clear_error(monkeypatch, tmp_path):
+    import detector
+
+    monkeypatch.setattr(detector, "_TEMPLATE_DIR", tmp_path)
+    with pytest.raises(FileNotFoundError, match="templates"):
+        analyze(np.zeros((1080, 1920, 3), np.uint8))
