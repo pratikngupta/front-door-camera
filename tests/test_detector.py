@@ -50,6 +50,12 @@ def test_blank_roi_reads_unknown():
     assert res["match_box"] is None
 
 
+def test_roi_smaller_than_templates_reads_unknown():
+    # A mistyped LOCK_ROI (e.g. 620,520,20,20) must not crash matchTemplate.
+    res = analyze(np.zeros((1080, 1920, 3), np.uint8), (0, 0, 20, 20))
+    assert res["reading"] == "unknown"
+
+
 def test_wrong_frame_geometry_is_unknown():
     # 1280x720 frame with a fake lock inside the clipped ROI crop: the
     # template must not confidently read it.

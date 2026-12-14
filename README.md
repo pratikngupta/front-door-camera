@@ -5,13 +5,13 @@ snapshot and publishes it to Home Assistant as an MQTT-discovered `lock`
 entity.
 
 How it works: a Tapo camera (snapshot endpoint via the Scrypted webhook URL)
-watches the door. A white sticker on the lock reads **horizontal = locked**
-and **vertical = unlocked** (verified 2026-12-14 against the live door). Each
-poll the service fetches the snapshot, locates the dark lock housing in a
-fixed region, measures the sticker's orientation, debounces (two agreeing
+watches the door. A white sticker on the lock changes appearance with the
+door state. Each poll the service fetches the snapshot and compares it
+against two stored sticker patches — horizontal (unlocked) and vertical
+(locked) — by normalized cross-correlation, debounces (two agreeing
 readings), and publishes a retained `lock.front_door_lock` entity
-(locked / unlocked). If the sticker can't be read (occlusion, camera moved,
-glare), the entity shows *unavailable* instead of guessing.
+(locked / unlocked). If neither patch matches confidently (occlusion, camera
+moved), the entity shows *unavailable* instead of guessing.
 
 ## Run
 

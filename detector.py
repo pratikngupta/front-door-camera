@@ -53,6 +53,11 @@ def analyze(img: np.ndarray, roi=DEFAULT_ROI) -> dict:
         result["inference_ms"] = (time.perf_counter() - t0) * 1000
         return result
     th, tv = _load_templates()
+    if (crop.shape[0] < max(th.shape[0], tv.shape[0])
+            or crop.shape[1] < max(th.shape[1], tv.shape[1])):
+        # ROI smaller than the templates: mistyped LOCK_ROI; never guess.
+        result["inference_ms"] = (time.perf_counter() - t0) * 1000
+        return result
     gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
     _, sh, _, sh_loc = cv2.minMaxLoc(
         cv2.matchTemplate(gray, th, cv2.TM_CCOEFF_NORMED))

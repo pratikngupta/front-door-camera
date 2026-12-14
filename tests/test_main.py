@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 from detector import DEFAULT_ROI
 from main import (
@@ -92,6 +93,15 @@ def test_discovery_configs_tombstone_removed_pixel_sensors():
     # empty payloads remove the stale pixel-count entities from HA
     assert cfgs["homeassistant/sensor/front_door_lock_sticker_px/config"] == ""
     assert cfgs["homeassistant/sensor/front_door_lock_housing_px/config"] == ""
+
+
+def test_ensure_templates_exits_loudly(monkeypatch, tmp_path):
+    import detector
+    import main as main_module
+
+    monkeypatch.setattr(detector, "_TEMPLATE_DIR", tmp_path)
+    with pytest.raises(SystemExit):
+        main_module.ensure_templates()
 
 
 def test_button_payload_triggers_on_demand_check():

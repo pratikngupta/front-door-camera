@@ -10,7 +10,7 @@ import paho.mqtt.client as mqtt
 import requests
 
 from config import get_env
-from detector import DEFAULT_ROI, analyze
+from detector import DEFAULT_ROI, _load_templates, analyze
 from state import LockStateMachine
 
 STATE_TOPIC = "front_door/lock/state"
@@ -212,6 +212,15 @@ def run_check(
     return reading
 
 
+def ensure_templates() -> None:
+    """Fail at startup, not mid-poll, when the sticker templates are gone."""
+    try:
+        _load_templates()
+    except FileNotFoundError as e:
+        log.error("%s", e)
+        raise SystemExit(1) from e
+
+
 def main() -> None:
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
@@ -220,6 +229,7 @@ def main() -> None:
     snapshot_url = get_env("SCRYPTED_WEBHOOK_URL")
     if not broker or not snapshot_url:
         raise SystemExit("MQTT_BROKER and SCRYPTED_WEBHOOK_URL are required")
+    ensure_templates()
     prefix = get_env("MQTT_DISCOVERY_PREFIX", "homeassistant") or "homeassistant"
     poll = int(get_env("POLL_SECONDS", "60") or 60)
     roi = parse_roi(get_env("LOCK_ROI"))
