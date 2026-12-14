@@ -31,10 +31,17 @@ unavailable. (Upgrading from the old binary-sensor version removes
 `binary_sensor.front_door_locked` automatically via a discovery tombstone.)
 
 The same device also carries diagnostics for spotting bad reads: **Orientation**,
-**Sticker Pixels**, **Housing Pixels** and **Inference Time** sensors, plus a
-**Lock View** camera showing the annotated ROI — housing box in green, sticker
-pixels in red, the reading in yellow — refreshed on every check, so a misread
-can be eyeballed in HA.
+**Match Score** (0–1 correlation of the winning sticker template; below 0.5 the
+reading is unknown) and **Inference Time** sensors, plus a **Lock View** camera
+showing the annotated ROI — the matched sticker in green, the reading and both
+template scores in yellow — refreshed on every check, so a misread can be
+eyeballed in HA.
+
+Detection is template matching against two committed patches in
+`image/templates/`, which is invariant to exposure changes. If you replace the
+sticker tape, regenerate them with `uv run python extract_templates.py`. If the
+camera moves or the stream changes, re-calibrate `LOCK_ROI`; a frame that no
+longer fits the calibrated ROI reads unknown rather than guessing.
 
 The same discovery creates a **Check Lock Now** button
 (`button.front_door_lock_check`) under the *Front Door Lock* device: pressing
