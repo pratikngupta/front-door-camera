@@ -20,8 +20,7 @@ COMMAND_TOPIC = "front_door/lock/set"
 
 DIAG_PREFIX = "front_door/lock/diag"
 ORIENTATION_TOPIC = f"{DIAG_PREFIX}/orientation"
-STICKER_PX_TOPIC = f"{DIAG_PREFIX}/sticker_px"
-HOUSING_PX_TOPIC = f"{DIAG_PREFIX}/housing_px"
+SCORE_TOPIC = f"{DIAG_PREFIX}/score"
 INFERENCE_MS_TOPIC = f"{DIAG_PREFIX}/inference_ms"
 IMAGE_TOPIC = "front_door/lock/image"
 
@@ -109,6 +108,10 @@ def discovery_configs(prefix: str) -> list[tuple[str, str]]:
         ),
         # empty payload removes the stale binary-sensor entity from HA
         (f"{prefix}/binary_sensor/front_door_lock/config", ""),
+        # empty payloads remove the stale pixel-count entities after the
+        # template-matching switch
+        (f"{prefix}/sensor/front_door_lock_sticker_px/config", ""),
+        (f"{prefix}/sensor/front_door_lock_housing_px/config", ""),
     ]
     for uid, extra in (
         (
@@ -120,23 +123,12 @@ def discovery_configs(prefix: str) -> list[tuple[str, str]]:
             },
         ),
         (
-            "front_door_lock_sticker_px",
+            "front_door_lock_match_score",
             {
-                "name": "Sticker Pixels",
-                "state_topic": STICKER_PX_TOPIC,
-                "unit_of_measurement": "px",
+                "name": "Match Score",
+                "state_topic": SCORE_TOPIC,
                 "state_class": "measurement",
-                "icon": "mdi:image-filter-center-focus",
-            },
-        ),
-        (
-            "front_door_lock_housing_px",
-            {
-                "name": "Housing Pixels",
-                "state_topic": HOUSING_PX_TOPIC,
-                "unit_of_measurement": "px",
-                "state_class": "measurement",
-                "icon": "mdi:image-filter-center-focus",
+                "icon": "mdi:chart-line",
             },
         ),
         (
@@ -198,8 +190,7 @@ def run_check(
     reading = diag["reading"]
     new_state = sm.feed(reading)  # unknown resets the debounce streak
     client.publish(ORIENTATION_TOPIC, diag["orientation"], qos=1, retain=True)
-    client.publish(STICKER_PX_TOPIC, str(diag["sticker_px"]), qos=1, retain=True)
-    client.publish(HOUSING_PX_TOPIC, str(diag["housing_px"]), qos=1, retain=True)
+    client.publish(SCORE_TOPIC, f"{diag['score']:.2f}", qos=1, retain=True)
     client.publish(
         INFERENCE_MS_TOPIC, f"{diag['inference_ms']:.1f}", qos=1, retain=True
     )

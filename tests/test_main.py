@@ -5,11 +5,10 @@ from main import (
     AVAIL_TOPIC,
     CHECK_TOPIC,
     COMMAND_TOPIC,
-    HOUSING_PX_TOPIC,
     IMAGE_TOPIC,
     INFERENCE_MS_TOPIC,
     ORIENTATION_TOPIC,
-    STICKER_PX_TOPIC,
+    SCORE_TOPIC,
     STATE_TOPIC,
     button_payload,
     discovery_configs,
@@ -75,16 +74,24 @@ def test_discovery_configs_include_diagnostic_sensors_and_preview_camera():
     cfgs = dict(discovery_configs("homeassistant"))
     for uid in (
         "front_door_lock_orientation",
-        "front_door_lock_sticker_px",
-        "front_door_lock_housing_px",
+        "front_door_lock_match_score",
         "front_door_lock_inference_ms",
     ):
         p = json.loads(cfgs[f"homeassistant/sensor/{uid}/config"])
         assert p["state_topic"].startswith("front_door/lock/diag/")
         assert p["device"]["identifiers"] == ["front_door_lock_sensor"]
-    cam = json.loads(cfgs["homeassistant/camera/front_door_lock_preview/config"])
+    cam = json.loads(cfgs["homeassistant/camera/front_door_lock_preview"] + "/config")
     assert cam["topic"] == "front_door/lock/image"
     assert cam["content_type"] == "image/jpeg"
+    score = json.loads(cfgs["homeassistant/sensor/front_door_lock_match_score/config"])
+    assert score["state_topic"] == "front_door/lock/diag/score"
+
+
+def test_discovery_configs_tombstone_removed_pixel_sensors():
+    cfgs = dict(discovery_configs("homeassistant"))
+    # empty payloads remove the stale pixel-count entities from HA
+    assert cfgs["homeassistant/sensor/front_door_lock_sticker_px/config"] == ""
+    assert cfgs["homeassistant/sensor/front_door_lock_housing_px/config"] == ""
 
 
 def test_button_payload_triggers_on_demand_check():
@@ -122,9 +129,10 @@ def fake_analyzer(reading="locked", orientation="horizontal"):
         return {
             "reading": reading,
             "orientation": orientation,
-            "housing_px": 100,
-            "housing_box": (0, 0, 10, 10),
-            "sticker_px": 50,
+            "score": 0.8,
+            "score_h": 0.8,
+            "score_v": 0.3,
+            "match_box": (0, 0, 10, 10),
             "inference_ms": 1.23,
             "annotated": np.zeros((8, 8, 3), np.uint8),
         }
@@ -157,8 +165,7 @@ def test_run_check_publishes_diagnostics_and_preview_image():
         analyzer=fake_analyzer(orientation="vertical"),
     )
     assert (ORIENTATION_TOPIC, "vertical") in c.published
-    assert (STICKER_PX_TOPIC, "50") in c.published
-    assert (HOUSING_PX_TOPIC, "100") in c.published
+    assert (SCORE_TOPIC, "0.80") in c.published
     assert (INFERENCE_MS_TOPIC, "1.2") in c.published
     images = [p for t, p in c.published if t == IMAGE_TOPIC]
     assert images and isinstance(images[0], (bytes, bytearray)) and len(images[0]) > 0
