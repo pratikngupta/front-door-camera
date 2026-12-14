@@ -23,7 +23,7 @@ def classify_lock(img: np.ndarray, roi: tuple[int, int, int, int] | None = None)
     """Return 'locked', 'unlocked', or 'unknown' (fail-safe when unreadable)."""
     x, y, w, h = roi if roi is not None else DEFAULT_ROI
     crop = img[y : y + h, x : x + w]
-    if crop.size == 0:
+    if crop.shape[:2] != (h, w):  # frame geometry changed: fail safe, not guess
         return "unknown"
     gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
 

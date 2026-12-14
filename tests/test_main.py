@@ -19,5 +19,5 @@ def test_discovery_payload_has_ha_required_keys():
     assert p["payload_on"] == "locked"
     assert p["payload_off"] == "unlocked"
     assert p["availability"][0]["topic"] == "front_door/lock/availability"
-    assert p["availability"][0]["payload_online"] == "online"
-    assert p["availability"][0]["payload_offline"] == "offline"
+    assert p["availability"][0]["payload_available"] == "online"
+    assert p["availability"][0]["payload_not_available"] == "offline"

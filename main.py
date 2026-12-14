@@ -40,8 +40,8 @@ def discovery_payload() -> dict:
         "availability": [
             {
                 "topic": AVAIL_TOPIC,
-                "payload_online": "online",
-                "payload_offline": "offline",
+                "payload_available": "online",
+                "payload_not_available": "offline",
             }
         ],
         "icon": "mdi:lock",
@@ -76,6 +76,9 @@ def main() -> None:
         client.username_pw_set(user, password or "")
 
     def on_connect(_c, _u, _f, reason, _p):
+        if reason != 0:
+            log.error("MQTT connection refused (reason %s); check broker/credentials", reason)
+            return
         _c.publish(f"{prefix}/binary_sensor/front_door_lock/config",
                    json.dumps(discovery_payload()), qos=1, retain=True)
         _c.publish(AVAIL_TOPIC, "online", qos=1, retain=True)
@@ -89,12 +92,12 @@ def main() -> None:
     while True:
         img = fetch_snapshot(snapshot_url)
         reading = classify_lock(img, roi) if img is not None else "unknown"
+        new_state = sm.feed(reading)  # unknown resets the debounce streak
         if reading == "unknown":
             client.publish(AVAIL_TOPIC, "offline", qos=1, retain=True)
             log.info("reading unknown -> unavailable")
         else:
             client.publish(AVAIL_TOPIC, "online", qos=1, retain=True)
-            new_state = sm.feed(reading)
             if new_state:
                 client.publish(STATE_TOPIC, new_state, qos=1, retain=True)
                 log.info("state -> %s", new_state)
