@@ -16,6 +16,10 @@ import numpy as np
 
 DEFAULT_ROI = (620, 520, 460, 330)
 MATCH_MIN = 0.5
+# Sticker search window in ROI coords. The camera is static and the sticker
+# sits at a calibrated position; searching the whole ROI lets bright window
+# mullions out-score the sticker, so the search is windowed to the lock.
+STICKER_WINDOW = (190, 55, 180, 120)
 
 _TEMPLATE_DIR = Path(__file__).resolve().parent / "image" / "templates"
 
@@ -53,12 +57,15 @@ def analyze(img: np.ndarray, roi=DEFAULT_ROI) -> dict:
         result["inference_ms"] = (time.perf_counter() - t0) * 1000
         return result
     th, tv = _load_templates()
-    if (crop.shape[0] < max(th.shape[0], tv.shape[0])
-            or crop.shape[1] < max(th.shape[1], tv.shape[1])):
-        # ROI smaller than the templates: mistyped LOCK_ROI; never guess.
+    wx, wy, ww, wh = STICKER_WINDOW
+    region = crop[wy:wy + wh, wx:wx + ww]
+    if (region.shape[0] < max(th.shape[0], tv.shape[0])
+            or region.shape[1] < max(th.shape[1], tv.shape[1])):
+        # Search window smaller than the templates: mistyped LOCK_ROI;
+        # never guess.
         result["inference_ms"] = (time.perf_counter() - t0) * 1000
         return result
-    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    gray = cv2.cvtColor(region, cv2.COLOR_BGR2GRAY)
     _, sh, _, sh_loc = cv2.minMaxLoc(
         cv2.matchTemplate(gray, th, cv2.TM_CCOEFF_NORMED))
     _, sv, _, sv_loc = cv2.minMaxLoc(
@@ -71,7 +78,7 @@ def analyze(img: np.ndarray, roi=DEFAULT_ROI) -> dict:
         template = tv if vertical else th
         loc = sv_loc if vertical else sh_loc
         tw, thh = template.shape[1], template.shape[0]
-        bx, by = int(loc[0]), int(loc[1])
+        bx, by = int(loc[0]) + wx, int(loc[1]) + wy
         result["orientation"] = "vertical" if vertical else "horizontal"
         result["reading"] = "locked" if vertical else "unlocked"
         result["match_box"] = (bx, by, tw, thh)

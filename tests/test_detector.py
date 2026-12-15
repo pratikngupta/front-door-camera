@@ -50,6 +50,18 @@ def test_blank_roi_reads_unknown():
     assert res["match_box"] is None
 
 
+def test_match_lands_on_housing_not_window_bands():
+    # A whole-ROI search let bright window mullions out-score the sticker;
+    # the search is windowed to the calibrated sticker region.
+    for p in ("image/unlocked-annoted.jpeg", "image/close-annoted.jpeg",
+              "image/dusk-unlocked.jpg", "image/night-frame.jpg",
+              "image/live-frame.jpg"):
+        res = analyze(read_sample(p))
+        assert res["match_box"] is not None, p
+        bx, by, _bw, _bh = res["match_box"]
+        assert 230 <= bx <= 330 and 80 <= by <= 140, (p, res["match_box"])
+
+
 def test_roi_smaller_than_templates_reads_unknown():
     # A mistyped LOCK_ROI (e.g. 620,520,20,20) must not crash matchTemplate.
     res = analyze(np.zeros((1080, 1920, 3), np.uint8), (0, 0, 20, 20))
