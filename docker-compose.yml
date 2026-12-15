@@ -6,3 +6,4 @@ services:
     restart: unless-stopped
     volumes:
       - ./archive:/app/archive
+    user: "1000:1000"
