@@ -3,5 +3,6 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY *.py .
+COPY image/templates/ image/templates/
 USER nobody
 CMD ["python", "main.py"]
