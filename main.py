@@ -232,6 +232,8 @@ def run_check(
     if img is None:
         client.publish(AVAIL_TOPIC, "offline", qos=1, retain=True)
         log.info("reading unknown -> unavailable")
+        _archive(archive_dir, "unavailable", sm.confirmed, None, sm.confirmed,
+                 0, [])
         return "unknown"
     img = normalize_size(img)  # camera quality changes must not break calibration
     diag = analyzer(img, roi)
@@ -248,6 +250,8 @@ def run_check(
     if reading == "unknown":
         client.publish(AVAIL_TOPIC, "offline", qos=1, retain=True)
         log.info("reading unknown -> unavailable")
+        _archive(archive_dir, "unavailable", sm.confirmed, None, sm.confirmed,
+                 0, [("trigger", img, diag)])
         return reading
 
     candidate = sm.observe(reading)

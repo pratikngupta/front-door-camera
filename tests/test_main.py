@@ -359,6 +359,39 @@ def test_archive_keeps_unknown_burst_frames(tmp_path):
     ]
 
 
+def test_archive_records_unavailable_reading(tmp_path):
+    c = FakeClient()
+    sm = LockStateMachine()
+    _archived_run(c, sm, tmp_path, ["locked"])
+    _clear(tmp_path)
+    _archived_run(c, sm, tmp_path, ["unknown"])
+    (a,) = _archives(tmp_path)
+    assert a["event"] == "unavailable"
+    assert a["confirmed_before"] == "locked"
+    assert a["candidate"] is None
+    assert [f["tag"] for f in a["frames"]] == ["trigger"]
+    assert a["frames"][0]["reading"] == "unknown"
+    assert (tmp_path / a["frames"][0]["file"]).exists()
+
+
+def test_archive_records_fetch_failure_without_frames(tmp_path):
+    c = FakeClient()
+    sm = LockStateMachine()
+    run_check(
+        c,
+        sm,
+        "unused",
+        (0, 0, 1, 1),
+        fetcher=lambda url: None,
+        sleeper=no_sleep,
+        archive_dir=str(tmp_path),
+    )
+    (a,) = _archives(tmp_path)
+    assert a["event"] == "unavailable"
+    assert a["frames"] == []
+    assert not list(tmp_path.glob("*.jpg"))
+
+
 def test_archive_writes_nothing_when_state_is_unchanged(tmp_path):
     c = FakeClient()
     sm = LockStateMachine()

@@ -58,17 +58,20 @@ it triggers an immediate snapshot check instead of waiting for the next poll.
 - `POLL_SECONDS` (default 60)
 - `LOCK_ROI` (default `620,520,460,330`) — x,y,w,h of the lock region at
   1920x1080; override if the camera moves
-- `ARCHIVE_DIR` — optional; when set, every state-change event is archived
-  for misread diagnosis (see below)
+- `ARCHIVE_DIR` — optional; when set, every state-change and unavailable
+  event is archived for misread diagnosis (see below)
 
 ## Misread archive
 
 Set `ARCHIVE_DIR` to capture the evidence behind every state change. For
-each `commit` (burst-confirmed change) and `reject` (candidate the burst
-refused) the service writes, into that directory:
+each `commit` (burst-confirmed change), `reject` (candidate the burst
+refused) and `unavailable` (snapshot fetch failed or the reading was
+unknown) the service writes, into that directory:
 
 - one JPEG per frame involved — the trigger snapshot plus every burst frame,
   exactly as the analyzer saw them (normalized to the calibration size);
+  an `unavailable` event from a failed fetch has no frames, only the
+  sidecar;
 - one JSON sidecar (`<timestamp>-<event>-<candidate>.json`) with the event
   type, confirmed state before/after, burst votes and, per frame: reading,
   orientation, both template scores, margin, match box, inference time and

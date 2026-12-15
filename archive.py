@@ -2,9 +2,11 @@
 
 When ARCHIVE_DIR is set, every state-change event — a burst-confirmed
 commit or a rejected candidate — is written as one JSON sidecar plus one
-JPEG per frame involved (trigger + burst frames). The frames are the
-normalized images the analyzer actually saw, so a misread episode can be
-replayed offline against new detector logic.
+JPEG per frame involved (trigger + burst frames), and every unavailable
+reading (fetch failure or unknown result) is written as an `unavailable`
+event (sidecar only when the fetch failed, so there was no frame). The
+frames are the normalized images the analyzer actually saw, so a misread
+episode can be replayed offline against new detector logic.
 """
 
 import json
