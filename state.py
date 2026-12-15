@@ -11,16 +11,27 @@ class LockStateMachine:
 
     def __init__(self):
         self.confirmed = None
+        self.unknown_streak = 0
 
     def observe(self, reading: str) -> str | None:
         """The new reading if this is a candidate change, else None."""
-        if reading in self.VALID and reading != self.confirmed:
-            return reading
+        if reading in self.VALID:
+            self.unknown_streak = 0
+            if reading != self.confirmed:
+                return reading
         return None
+
+    def record_unknown(self, offline_after: int = 2) -> bool:
+        """Record an unknown/failed reading; return True when the entity
+        should go offline (no confirmed state yet, or consecutive unknowns
+        reached offline_after)."""
+        self.unknown_streak += 1
+        return self.confirmed is None or self.unknown_streak >= offline_after
 
     def commit(self, reading: str) -> str | None:
         """Make the state confirmed; returns the reading, or None if invalid."""
         if reading not in self.VALID:
             return None
         self.confirmed = reading
+        self.unknown_streak = 0
         return reading

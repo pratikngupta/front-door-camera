@@ -2,6 +2,7 @@
 
 import json
 import logging
+import threading
 import time
 
 import cv2
@@ -33,6 +34,9 @@ CONFIRM_TOPIC = f"{DIAG_PREFIX}/confirm"
 CONFIRM_READINGS = 3
 CONFIRM_WINDOW_S = 10
 CONFIRM_QUORUM = 2
+# Consecutive unknown/failed polls before marking a previously confirmed
+# entity offline (prevents brief walk-by occlusion from flapping HA).
+UNKNOWN_OFFLINE_AFTER = 2
 
 AVAILABILITY = [
     {
@@ -230,8 +234,16 @@ def run_check(
     annotated preview image so misreads can be eyeballed in HA."""
     img = fetcher(snapshot_url)
     if img is None:
-        client.publish(AVAIL_TOPIC, "offline", qos=1, retain=True)
-        log.info("reading unknown -> unavailable")
+        if sm.record_unknown(UNKNOWN_OFFLINE_AFTER):
+            client.publish(AVAIL_TOPIC, "offline", qos=1, retain=True)
+            log.info("reading unknown -> unavailable")
+        else:
+            log.info(
+                "reading unknown (%d/%d before unavailable; holding %s)",
+                sm.unknown_streak,
+                UNKNOWN_OFFLINE_AFTER,
+                sm.confirmed,
+            )
         _archive(archive_dir, "unavailable", sm.confirmed, None, sm.confirmed,
                  0, [])
         return "unknown"
@@ -248,8 +260,16 @@ def run_check(
     if ok:
         client.publish(IMAGE_TOPIC, buf.tobytes(), qos=1, retain=True)
     if reading == "unknown":
-        client.publish(AVAIL_TOPIC, "offline", qos=1, retain=True)
-        log.info("reading unknown -> unavailable")
+        if sm.record_unknown(UNKNOWN_OFFLINE_AFTER):
+            client.publish(AVAIL_TOPIC, "offline", qos=1, retain=True)
+            log.info("reading unknown -> unavailable")
+        else:
+            log.info(
+                "reading unknown (%d/%d before unavailable; holding %s)",
+                sm.unknown_streak,
+                UNKNOWN_OFFLINE_AFTER,
+                sm.confirmed,
+            )
         _archive(archive_dir, "unavailable", sm.confirmed, None, sm.confirmed,
                  0, [("trigger", img, diag)])
         return reading
@@ -340,6 +360,7 @@ def main() -> None:
     if user:
         client.username_pw_set(user, password or "")
     sm = LockStateMachine()
+    check_lock = threading.Lock()
 
     def on_connect(_c, _u, _f, reason, _p):
         if reason != 0:
@@ -357,7 +378,8 @@ def main() -> None:
         payload = msg.payload.strip()
         if msg.topic == CHECK_TOPIC and payload == b"CHECK":
             log.info("on-demand check requested")
-            run_check(client, sm, snapshot_url, roi, archive_dir=archive_dir)
+            with check_lock:
+                run_check(client, sm, snapshot_url, roi, archive_dir=archive_dir)
         elif msg.topic == COMMAND_TOPIC:
             # observation-only: we cannot actuate the lock, but confirm the
             # command with a fresh reading so HA never waits for a stale state
@@ -365,7 +387,8 @@ def main() -> None:
                 "lock command %r received; actuation unsupported, refreshing",
                 payload,
             )
-            run_check(client, sm, snapshot_url, roi, archive_dir=archive_dir)
+            with check_lock:
+                run_check(client, sm, snapshot_url, roi, archive_dir=archive_dir)
 
     def on_log(_c, _u, level, buf):
         if level >= logging.WARNING:  # paho passes logging-level ints
@@ -388,7 +411,8 @@ def main() -> None:
 
     log.info("polling every %ss, roi=%s", poll, roi)
     while True:
-        run_check(client, sm, snapshot_url, roi, archive_dir=archive_dir)
+        with check_lock:
+            run_check(client, sm, snapshot_url, roi, archive_dir=archive_dir)
         time.sleep(poll)
 
 

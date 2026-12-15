@@ -43,6 +43,7 @@ def save_event(
             "score_h": diag.get("score_h"),
             "score_v": diag.get("score_v"),
             "margin": diag.get("margin"),
+            "housing_score": diag.get("housing_score"),
             "match_box": diag.get("match_box"),
             "inference_ms": diag.get("inference_ms"),
             "shape": list(img.shape),

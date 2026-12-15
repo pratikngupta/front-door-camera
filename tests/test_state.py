@@ -32,3 +32,19 @@ def test_commit_rejects_invalid_readings():
     sm = LockStateMachine()
     assert sm.commit("unknown") is None
     assert sm.confirmed is None
+
+
+def test_unknown_streak_debounces_offline_after_confirmed():
+    sm = LockStateMachine()
+    # Before any confirmed state, unknown goes offline immediately
+    assert sm.record_unknown(offline_after=2) is True
+
+    sm.commit("locked")
+    assert sm.unknown_streak == 0
+    # First unknown holds last confirmed state; second triggers offline
+    assert sm.record_unknown(offline_after=2) is False
+    assert sm.record_unknown(offline_after=2) is True
+    # Valid observation resets the streak
+    sm.observe("locked")
+    assert sm.unknown_streak == 0
+    assert sm.record_unknown(offline_after=2) is False

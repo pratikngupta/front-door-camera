@@ -8,6 +8,7 @@ exposure changes. The better-scoring patch's orientation is the reading;
 a best score below MATCH_MIN means the sticker was not seen (unknown).
 """
 
+import functools
 import time
 from pathlib import Path
 
@@ -15,22 +16,35 @@ import cv2
 import numpy as np
 
 DEFAULT_ROI = (620, 520, 460, 330)
-MATCH_MIN = 0.5
+MATCH_MIN = 0.70
 # A confident reading also needs the winner to beat the runner-up by this
 # margin: glare or partial occlusion can push both templates' scores up
 # together, leaving a narrow (untrustworthy) winner.
-MARGIN_MIN = 0.05
-# Sticker search window in ROI coords. The camera is static and the sticker
-# sits at a calibrated position; searching the whole ROI lets bright window
-# mullions out-score the sticker, so the search is windowed to the lock.
-STICKER_WINDOW = (190, 55, 180, 120)
-# The sticker never moves, only its orientation changes, so the winning
-# match must also land at the calibrated sticker centre. A person hiding
-# the sticker lets bright look-alikes (plate edge highlights) out-score it
-# and a confident wrong reading is worse than unknown; matches farther
-# than the tolerance from the anchor are rejected as look-alikes.
+MARGIN_MIN = 0.20
+# Minimum grayscale standard deviation inside the winning match patch.
+# TM_CCOEFF_NORMED is variance-normalized, so a faint 2-3 gray-level wrinkle
+# on a dark occluded surface can still correlate; requiring real contrast
+# rejects flat/noisy patches while still passing dark dusk frames.
+CONTRAST_MIN = 8.0
+# The sticker never moves, only its orientation changes, so template search is
+# anchored directly around the calibrated sticker centre. Searching a wider
+# window lets bright housing bezel edges out-score a slightly tilted sticker
+# and reject valid frames as off-anchor.
 STICKER_ANCHOR = (252, 109)  # ROI coords, measured from confirmed readings
-STICKER_ANCHOR_TOL = 30
+STICKER_ANCHOR_TOL = 20
+# Stage-1 housing registration: locating the black lock housing first both
+# verifies the door is closed and unoccluded AND tracks camera bumps up to
+# +-60px horizontally / +-50px vertically before Stage-2 sticker matching.
+HOUSING_ORIGIN = (232, 82)  # top-left of housing.png in calibrated ROI coords
+HOUSING_ANCHOR_OFFSET = (
+    STICKER_ANCHOR[0] - HOUSING_ORIGIN[0],
+    STICKER_ANCHOR[1] - HOUSING_ORIGIN[1],
+)
+HOUSING_SEARCH_PAD = (60, 50)
+HOUSING_MATCH_MIN = 0.78
+# Deadbolt thumbturn play tilts the sticker by up to ~20 deg between lockings;
+# matching a small rotated template bank keeps correlation >0.90 across tilt.
+ROTATION_ANGLES = (-25, -15, -5, 0, 5, 15, 25)
 # Resolution the ROI, templates and window are calibrated against. The
 # camera's quality setting can change (1080p -> 2K); frames arriving at a
 # different size are rescaled back to this before detection so the
@@ -64,20 +78,121 @@ def read_from_scores(sh: float, sv: float) -> tuple[str, str] | None:
 _TEMPLATE_DIR = Path(__file__).resolve().parent / "image" / "templates"
 
 
-def _load_templates():
-    h = cv2.imread(str(_TEMPLATE_DIR / "sticker-horizontal.png"),
+def _rotate_template(tmpl: np.ndarray, angle_deg: float) -> np.ndarray:
+    if angle_deg == 0:
+        return tmpl
+    thh, tww = tmpl.shape[:2]
+    pad = 8
+    padded = cv2.copyMakeBorder(tmpl, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
+    ph, pw = padded.shape[:2]
+    rot_m = cv2.getRotationMatrix2D((pw / 2, ph / 2), angle_deg, 1.0)
+    rot = cv2.warpAffine(
+        padded, rot_m, (pw, ph),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+    cy, cx = ph // 2, pw // 2
+    return rot[
+        cy - thh // 2 - 2:cy + (thh - thh // 2) + 2,
+        cx - tww // 2 - 2:cx + (tww - tww // 2) + 2,
+    ].copy()
+
+
+@functools.lru_cache(maxsize=4)
+def _load_template_banks(template_dir: Path):
+    h = cv2.imread(str(template_dir / "sticker-horizontal.png"),
                    cv2.IMREAD_GRAYSCALE)
-    v = cv2.imread(str(_TEMPLATE_DIR / "sticker-vertical.png"),
+    v = cv2.imread(str(template_dir / "sticker-vertical.png"),
                    cv2.IMREAD_GRAYSCALE)
     if h is None or v is None:
         raise FileNotFoundError(
             "sticker templates missing; run extract_templates.py")
-    return h, v
+    h_bank = tuple(_rotate_template(h, a) for a in ROTATION_ANGLES)
+    v_bank = tuple(_rotate_template(v, a) for a in ROTATION_ANGLES)
+    return h_bank, v_bank
+
+
+@functools.lru_cache(maxsize=4)
+def _load_housing_template(
+    template_dir: Path,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    tmpl = cv2.imread(str(template_dir / "housing.png"), cv2.IMREAD_GRAYSCALE)
+    mask = cv2.imread(str(template_dir / "housing-mask.png"), cv2.IMREAD_GRAYSCALE)
+    if tmpl is None:
+        return None, None
+    return tmpl, mask
+
+
+def _load_templates():
+    h_bank, v_bank = _load_template_banks(_TEMPLATE_DIR)
+    zero_idx = ROTATION_ANGLES.index(0)
+    return h_bank[zero_idx], v_bank[zero_idx]
+
+
+def _locate_housing(
+    crop_gray: np.ndarray,
+    h_tmpl: np.ndarray,
+    h_mask: np.ndarray | None,
+) -> tuple[float, tuple[int, int, int, int] | None, tuple[int, int]]:
+    """Locate the lock housing within HOUSING_SEARCH_PAD of HOUSING_ORIGIN.
+    Returns (score, housing_box, registered_sticker_anchor)."""
+    hh, hw = h_tmpl.shape[:2]
+    hx0, hy0 = HOUSING_ORIGIN
+    px, py = HOUSING_SEARCH_PAD
+    rx0 = max(0, hx0 - px)
+    ry0 = max(0, hy0 - py)
+    rx1 = min(crop_gray.shape[1], hx0 + hw + px)
+    ry1 = min(crop_gray.shape[0], hy0 + hh + py)
+    region = crop_gray[ry0:ry1, rx0:rx1]
+    if region.shape[0] < hh or region.shape[1] < hw:
+        return 0.0, None, STICKER_ANCHOR
+    res = cv2.matchTemplate(region, h_tmpl, cv2.TM_CCOEFF_NORMED, mask=h_mask)
+    res = np.nan_to_num(res, nan=-1.0, posinf=-1.0, neginf=-1.0)
+    _, score, _, loc = cv2.minMaxLoc(res)
+    bx, by = int(loc[0]) + rx0, int(loc[1]) + ry0
+    anchor = (bx + HOUSING_ANCHOR_OFFSET[0], by + HOUSING_ANCHOR_OFFSET[1])
+    return max(0.0, float(score)), (bx, by, hw, hh), anchor
+
+
+def _best_anchor_match(
+    gray: np.ndarray,
+    bank: tuple[np.ndarray, ...],
+    sx0: int,
+    sy0: int,
+    anchor: tuple[int, int] = STICKER_ANCHOR,
+) -> tuple[float, tuple[int, int, int, int] | None, float]:
+    """Best NCC match across rotated templates whose centre is within
+    STICKER_ANCHOR_TOL of anchor."""
+    ax, ay = anchor
+    tol_sq = STICKER_ANCHOR_TOL ** 2
+    best_score = -1.0
+    best_box = None
+    best_std = 0.0
+    for tmpl in bank:
+        thh, tww = tmpl.shape[:2]
+        if gray.shape[0] < thh or gray.shape[1] < tww:
+            continue
+        rmap = cv2.matchTemplate(gray, tmpl, cv2.TM_CCOEFF_NORMED)
+        ys, xs = np.ogrid[:rmap.shape[0], :rmap.shape[1]]
+        cx = xs + sx0 + tww / 2.0
+        cy = ys + sy0 + thh / 2.0
+        mask = ((cx - ax) ** 2 + (cy - ay) ** 2) <= tol_sq
+        if not np.any(mask):
+            continue
+        masked = np.where(mask, rmap, -2.0)
+        r, c = np.unravel_index(int(np.argmax(masked)), masked.shape)
+        score = float(masked[r, c])
+        if score > best_score:
+            best_score = score
+            best_box = (int(c) + sx0, int(r) + sy0, tww, thh)
+            best_std = float(np.std(gray[r:r + thh, c:c + tww]))
+    return max(0.0, best_score), best_box, best_std
 
 
 def analyze(img: np.ndarray, roi=DEFAULT_ROI) -> dict:
     """One snapshot -> {"reading", "orientation", "score", "score_h",
-    "score_v", "margin", "match_box", "inference_ms", "annotated"}."""
+    "score_v", "margin", "housing_score", "match_box", "inference_ms",
+    "annotated"}."""
     t0 = time.perf_counter()
     x, y, w, h = roi
     crop = img[y:y + h, x:x + w]
@@ -88,6 +203,7 @@ def analyze(img: np.ndarray, roi=DEFAULT_ROI) -> dict:
         "score_h": 0.0,
         "score_v": 0.0,
         "margin": 0.0,
+        "housing_score": 0.0,
         "match_box": None,
         "inference_ms": 0.0,
         "annotated": crop.copy(),
@@ -97,45 +213,61 @@ def analyze(img: np.ndarray, roi=DEFAULT_ROI) -> dict:
         # changed (different stream, bump, zoom). Never read confidently.
         result["inference_ms"] = (time.perf_counter() - t0) * 1000
         return result
-    th, tv = _load_templates()
-    wx, wy, ww, wh = STICKER_WINDOW
-    region = crop[wy:wy + wh, wx:wx + ww]
-    if (region.shape[0] < max(th.shape[0], tv.shape[0])
-            or region.shape[1] < max(th.shape[1], tv.shape[1])):
+    h_bank, v_bank = _load_template_banks(_TEMPLATE_DIR)
+    crop_gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+
+    # Stage 1: verify the lock housing is visible and register its position
+    anchor = STICKER_ANCHOR
+    h_tmpl, h_mask = _load_housing_template(_TEMPLATE_DIR)
+    if h_tmpl is not None:
+        h_score, h_box, reg_anchor = _locate_housing(crop_gray, h_tmpl, h_mask)
+        result["housing_score"] = h_score
+        if h_box is None or h_score < HOUSING_MATCH_MIN:
+            # Housing occluded, door open, or camera shifted out of range.
+            result["inference_ms"] = (time.perf_counter() - t0) * 1000
+            return result
+        anchor = reg_anchor
+        hx, hy, hw, hh = h_box
+        cv2.rectangle(
+            result["annotated"], (hx, hy), (hx + hw, hy + hh), (255, 160, 0), 1
+        )
+
+    # Stage 2: rotated template matching tightly anchored on the sticker
+    max_th = max(t.shape[0] for t in (*h_bank, *v_bank))
+    max_tw = max(t.shape[1] for t in (*h_bank, *v_bank))
+    ax, ay = anchor
+    pad_x = STICKER_ANCHOR_TOL + max_tw // 2 + 2
+    pad_y = STICKER_ANCHOR_TOL + max_th // 2 + 2
+    sx0 = max(0, ax - pad_x)
+    sy0 = max(0, ay - pad_y)
+    sx1 = min(crop_gray.shape[1], ax + pad_x)
+    sy1 = min(crop_gray.shape[0], ay + pad_y)
+    gray = crop_gray[sy0:sy1, sx0:sx1]
+    if gray.shape[0] < max_th or gray.shape[1] < max_tw:
         # Search window smaller than the templates: mistyped LOCK_ROI;
         # never guess.
         result["inference_ms"] = (time.perf_counter() - t0) * 1000
         return result
-    gray = cv2.cvtColor(region, cv2.COLOR_BGR2GRAY)
-    _, sh, _, sh_loc = cv2.minMaxLoc(
-        cv2.matchTemplate(gray, th, cv2.TM_CCOEFF_NORMED))
-    _, sv, _, sv_loc = cv2.minMaxLoc(
-        cv2.matchTemplate(gray, tv, cv2.TM_CCOEFF_NORMED))
-    result["score_h"], result["score_v"] = float(sh), float(sv)
+
+    sh, box_h, std_h = _best_anchor_match(gray, h_bank, sx0, sy0, anchor)
+    sv, box_v, std_v = _best_anchor_match(gray, v_bank, sx0, sy0, anchor)
+    result["score_h"], result["score_v"] = sh, sv
     result["score"] = best = max(sh, sv)
     result["margin"] = best - min(sh, sv)
 
     decided = read_from_scores(sh, sv)
-    winner = None
     if decided is not None:
         vertical = sv > sh
-        template = tv if vertical else th
-        loc = sv_loc if vertical else sh_loc
-        tw, thh = template.shape[1], template.shape[0]
-        bx, by = int(loc[0]) + wx, int(loc[1]) + wy
-        cx, cy = bx + tw / 2, by + thh / 2
-        if ((cx - STICKER_ANCHOR[0]) ** 2 + (cy - STICKER_ANCHOR[1]) ** 2
-                <= STICKER_ANCHOR_TOL ** 2):
-            winner = (decided, (bx, by, tw, thh))
-        # else: look-alike off the sticker (occlusion) -> unknown
-    if winner is not None:
-        decided, (bx, by, tw, thh) = winner
-        result["orientation"] = decided[0]
-        result["reading"] = decided[1]
-        result["match_box"] = (bx, by, tw, thh)
-        vis = result["annotated"]
-        cv2.rectangle(vis, (bx, by), (bx + tw, by + thh), (0, 255, 0), 2)
-        cv2.putText(vis, f"{result['reading']} h={sh:.2f} v={sv:.2f}",
-                    (4, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 0), 1)
+        match_box = box_v if vertical else box_h
+        match_std = std_v if vertical else std_h
+        if match_box is not None and match_std >= CONTRAST_MIN:
+            bx, by, tw, thh = match_box
+            result["orientation"] = decided[0]
+            result["reading"] = decided[1]
+            result["match_box"] = match_box
+            vis = result["annotated"]
+            cv2.rectangle(vis, (bx, by), (bx + tw, by + thh), (0, 255, 0), 2)
+            cv2.putText(vis, f"{result['reading']} h={sh:.2f} v={sv:.2f}",
+                        (4, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 0), 1)
     result["inference_ms"] = (time.perf_counter() - t0) * 1000
     return result

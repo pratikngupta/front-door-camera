@@ -123,6 +123,26 @@ def test_run_check_unknown_publishes_offline_only():
     assert not any(t == STATE_TOPIC for t, _ in c.published)
 
 
+def test_transient_unknown_does_not_flap_confirmed_state_offline():
+    c = FakeClient()
+    sm = LockStateMachine()
+    burst_run(c, sm, ["locked"])
+    c.published.clear()
+    # First transient unknown (e.g. walk-by occlusion) does not mark offline
+    burst_run(c, sm, ["unknown"])
+    assert (AVAIL_TOPIC, "offline") not in c.published
+    # Second consecutive unknown marks offline
+    burst_run(c, sm, ["unknown"])
+    assert (AVAIL_TOPIC, "offline") in c.published
+    # A valid reading brings it back online and resets the streak
+    c.published.clear()
+    burst_run(c, sm, ["locked"])
+    assert (AVAIL_TOPIC, "online") in c.published
+    c.published.clear()
+    burst_run(c, sm, ["unknown"])
+    assert (AVAIL_TOPIC, "offline") not in c.published
+
+
 def test_run_check_republishes_state_even_without_change():
     c = FakeClient()
     sm = LockStateMachine()

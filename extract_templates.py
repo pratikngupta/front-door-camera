@@ -17,6 +17,11 @@ SOURCES = (
     ("image/unlocked-annoted.jpeg", "sticker-horizontal"),
     ("image/close-annoted.jpeg", "sticker-vertical"),
 )
+HOUSING_SOURCE = "image/live-frame.jpg"
+HOUSING_PAD = 8
+# Interior sticker zone (ROI coords) masked out of the housing template so
+# locked vs unlocked sticker orientation does not bias housing registration.
+STICKER_MASK_ROI = (242, 92, 274, 131)
 
 
 def housing_box(gray: np.ndarray):
@@ -60,6 +65,27 @@ def sticker_patch(gray: np.ndarray) -> np.ndarray:
     return inner[y:y + h, x:x + w].copy()
 
 
+def housing_template_and_mask(gray: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    hb = housing_box(gray)
+    if hb is None:
+        raise SystemExit("no housing found in housing reference frame")
+    _, bx, by, bw, bh = hb
+    hx0 = max(0, bx - HOUSING_PAD)
+    hy0 = max(0, by - HOUSING_PAD)
+    hx1 = min(gray.shape[1], bx + bw + HOUSING_PAD)
+    hy1 = min(gray.shape[0], by + bh + HOUSING_PAD)
+    tmpl = gray[hy0:hy1, hx0:hx1].copy()
+    mask = np.full_like(tmpl, 255)
+    # Keep all 4 housing borders unmasked; zero out only the interior sticker
+    # zone so housing matching is invariant to lock orientation.
+    mx0 = max(HOUSING_PAD + 2, STICKER_MASK_ROI[0] - hx0)
+    my0 = max(HOUSING_PAD + 2, STICKER_MASK_ROI[1] - hy0)
+    mx1 = min(tmpl.shape[1] - HOUSING_PAD, STICKER_MASK_ROI[2] - hx0)
+    my1 = min(tmpl.shape[0] - HOUSING_PAD - 2, STICKER_MASK_ROI[3] - hy0)
+    mask[my0:my1, mx0:mx1] = 0
+    return tmpl, mask
+
+
 def main() -> None:
     root = Path(__file__).resolve().parent
     OUT.mkdir(parents=True, exist_ok=True)
@@ -72,6 +98,16 @@ def main() -> None:
         patch = sticker_patch(gray)
         cv2.imwrite(str(OUT / f"{name}.png"), patch)
         print(name, patch.shape)
+
+    h_img = cv2.imread(str(root / HOUSING_SOURCE))
+    if h_img is None:
+        raise SystemExit(f"cannot read {HOUSING_SOURCE}")
+    x, y, w, h = ROI
+    h_gray = cv2.cvtColor(h_img[y:y + h, x:x + w], cv2.COLOR_BGR2GRAY)
+    h_tmpl, h_mask = housing_template_and_mask(h_gray)
+    cv2.imwrite(str(OUT / "housing.png"), h_tmpl)
+    cv2.imwrite(str(OUT / "housing-mask.png"), h_mask)
+    print("housing", h_tmpl.shape)
 
 
 if __name__ == "__main__":

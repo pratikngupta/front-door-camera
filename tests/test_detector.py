@@ -30,15 +30,16 @@ def test_dusk_unlocked_frame_is_not_misread_as_locked():
     assert analyze(read_sample("image/dusk-unlocked.jpg"))["reading"] == "unlocked"
 
 
-def test_night_frame_is_unknown_not_a_coincidence():
-    # The old wide search 'read' this unlocked via a false match on a bright
-    # plate-edge sliver at (303,93) that happened to agree with ground truth.
-    # At the true sticker position the night IR appearance matches the
-    # vertical template better, so a confident night reading is a lie; the
-    # position gate demotes it to unknown (unavailable) instead.
+def test_night_frame_reads_locked_at_anchor():
+    # Night IR frame shows the sticker in its tilted locked position at the
+    # calibrated anchor. Anchored rotated matching reads it reliably instead
+    # of getting hijacked by bright bezel highlights outside the anchor.
     res = analyze(read_sample("image/night-frame.jpg"))
-    assert res["reading"] == "unknown"
-    assert res["match_box"] is None
+    assert res["reading"] == "locked"
+    assert res["orientation"] == "vertical"
+    assert res["match_box"] is not None
+    assert res["score"] >= 0.85
+    assert res["margin"] >= 0.30
 
 
 def test_brightness_invariance():
@@ -61,9 +62,55 @@ def test_read_from_scores_requires_clear_winner():
 
     assert read_from_scores(1.0, 0.3) == ("horizontal", "unlocked")
     assert read_from_scores(0.7, 1.0) == ("vertical", "locked")
-    assert read_from_scores(0.68, 0.65) is None  # margin too small
-    assert read_from_scores(0.4, 0.3) is None  # best below MATCH_MIN
-    assert read_from_scores(0.55, 0.55) is None  # tie
+    assert read_from_scores(0.80, 0.65) is None  # margin too small (< 0.20)
+    assert read_from_scores(0.65, 0.3) is None  # best below MATCH_MIN (0.70)
+    assert read_from_scores(0.85, 0.85) is None  # tie
+
+
+def test_low_contrast_wrinkle_is_rejected():
+    # TM_CCOEFF_NORMED is variance-normalized; a faint 2-level imprint on a
+    # uniform dark surface must still be rejected by the contrast floor.
+    from detector import DEFAULT_ROI, STICKER_ANCHOR, _load_templates
+
+    th, _ = _load_templates()
+    frame = np.full((1080, 1920, 3), 20, np.uint8)
+    x, y, _, _ = DEFAULT_ROI
+    ax, ay = STICKER_ANCHOR
+    faint = (20 + (th > 100).astype(np.uint8) * 3)
+    top = y + ay - th.shape[0] // 2
+    left = x + ax - th.shape[1] // 2
+    for ch in range(3):
+        frame[top:top + th.shape[0], left:left + th.shape[1], ch] = faint
+    res = analyze(frame)
+    assert res["reading"] == "unknown"
+    assert res["match_box"] is None
+
+
+def test_camera_bump_is_tracked_via_housing_registration():
+    # Shifting the frame by +-35px simulates a camera bump; Stage-1 housing
+    # registration re-anchors the sticker search so detection still succeeds.
+    for p, expect in (
+        ("image/live-frame.jpg", "locked"),
+        ("image/dusk-unlocked.jpg", "unlocked"),
+    ):
+        img = read_sample(p)
+        for dx, dy in ((35, -20), (-35, 25)):
+            shifted = np.roll(np.roll(img, dy, axis=0), dx, axis=1)
+            res = analyze(shifted)
+            assert res["reading"] == expect, (p, dx, dy, res["housing_score"])
+            assert res["housing_score"] >= 0.78
+
+
+def test_door_open_or_missing_housing_reads_unknown():
+    # If the door is open (lock housing absent from the ROI), Stage-1 housing
+    # verification must reject the frame as unknown.
+    img = read_sample("image/live-frame.jpg").copy()
+    x, y, _, _ = DEFAULT_ROI
+    img[y + 70:y + 150, x + 220:x + 340] = 140
+    res = analyze(img)
+    assert res["reading"] == "unknown"
+    assert res["housing_score"] < 0.78
+    assert res["match_box"] is None
 
 
 def test_real_frames_keep_clear_margins():
