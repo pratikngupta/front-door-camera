@@ -1,39 +1,26 @@
-"""Debounce for lock readings: flip state only after agreeing readings."""
+"""Lock state confirmation: a change only commits after a burst agrees."""
 
 
 class LockStateMachine:
-    """Publishes on the first valid reading, then only after `confirmations`
-    consecutive agreeing readings. 'unknown' never publishes and resets the
-    pending streak."""
+    """Holds the confirmed state. A valid reading that differs from it is a
+    *candidate*; the caller (run_check) runs a confirmation burst inside a
+    short window and calls commit() only when the burst quorum agrees.
+    'unknown' is never a candidate and never commits."""
 
     VALID = ("locked", "unlocked")
 
-    def __init__(self, confirmations: int = 2):
-        self.confirmations = confirmations
+    def __init__(self):
         self.confirmed = None
-        self.pending = None
-        self.streak = 0
 
-    def feed(self, reading: str) -> str | None:
-        if reading not in self.VALID:
-            self.pending = None
-            self.streak = 0
-            return None
-        if self.confirmed is None:
-            self.confirmed = reading
-            return reading
-        if reading == self.confirmed:
-            self.pending = None
-            self.streak = 0
-            return None
-        if reading == self.pending:
-            self.streak += 1
-        else:
-            self.pending = reading
-            self.streak = 1
-        if self.streak >= self.confirmations:
-            self.confirmed = reading
-            self.pending = None
-            self.streak = 0
+    def observe(self, reading: str) -> str | None:
+        """The new reading if this is a candidate change, else None."""
+        if reading in self.VALID and reading != self.confirmed:
             return reading
         return None
+
+    def commit(self, reading: str) -> str | None:
+        """Make the state confirmed; returns the reading, or None if invalid."""
+        if reading not in self.VALID:
+            return None
+        self.confirmed = reading
+        return reading

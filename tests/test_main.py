@@ -6,6 +6,7 @@ from main import (
     AVAIL_TOPIC,
     CHECK_TOPIC,
     COMMAND_TOPIC,
+    CONFIRM_TOPIC,
     IMAGE_TOPIC,
     INFERENCE_MS_TOPIC,
     MARGIN_TOPIC,
@@ -78,6 +79,7 @@ def test_discovery_configs_include_diagnostic_sensors_and_preview_camera():
         "front_door_lock_orientation",
         "front_door_lock_match_score",
         "front_door_lock_match_margin",
+        "front_door_lock_confirm",
         "front_door_lock_inference_ms",
     ):
         p = json.loads(cfgs[f"homeassistant/sensor/{uid}/config"])
@@ -134,6 +136,85 @@ def test_run_check_republishes_state_even_without_change():
             analyzer=fake_analyzer(),
         )
     assert sum(1 for t, _ in c.published if t == STATE_TOPIC) == 2
+
+
+def scripted_analyzer(readings):
+    """Analyzer that returns one scripted reading per call."""
+    it = iter(readings)
+
+    def _analyze(img, roi):
+        r = next(it)
+        return {
+            "reading": r,
+            "orientation": "vertical" if r == "locked" else "horizontal",
+            "score": 0.8,
+            "score_h": 0.8,
+            "score_v": 0.3,
+            "margin": 0.3,
+            "inference_ms": 1.0,
+            "annotated": np.zeros((8, 8, 3), np.uint8),
+        }
+
+    return _analyze
+
+
+def no_sleep(_seconds):
+    pass
+
+
+def burst_run(c, sm, readings):
+    """One run_check cycle with a fixed fetcher and no real sleeping."""
+    run_check(
+        c,
+        sm,
+        "unused",
+        (0, 0, 1, 1),
+        fetcher=lambda url: np.zeros((4, 4, 3), np.uint8),
+        analyzer=scripted_analyzer(readings),
+        sleeper=no_sleep,
+    )
+
+
+def test_burst_confirms_change():
+    c = FakeClient()
+    sm = LockStateMachine()
+    burst_run(c, sm, ["locked"])  # first reading commits immediately
+    c.published.clear()
+    burst_run(c, sm, ["unlocked", "unlocked", "unlocked"])
+    assert (STATE_TOPIC, "unlocked") in c.published
+    assert (CONFIRM_TOPIC, "confirmed") in c.published
+
+
+def test_lone_candidate_is_rejected():
+    c = FakeClient()
+    sm = LockStateMachine()
+    burst_run(c, sm, ["locked"])
+    c.published.clear()
+    burst_run(c, sm, ["unlocked", "locked", "locked"])
+    assert (CONFIRM_TOPIC, "rejected") in c.published
+    # self-heal republish carries the confirmed state, never the candidate
+    assert (STATE_TOPIC, "locked") in c.published
+    assert (STATE_TOPIC, "unlocked") not in c.published
+
+
+def test_majority_of_three_confirms():
+    c = FakeClient()
+    sm = LockStateMachine()
+    burst_run(c, sm, ["locked"])
+    c.published.clear()
+    burst_run(c, sm, ["unlocked", "unlocked", "locked"])
+    assert (STATE_TOPIC, "unlocked") in c.published
+    assert (CONFIRM_TOPIC, "confirmed") in c.published
+
+
+def test_unknown_burst_frames_do_not_reach_quorum():
+    c = FakeClient()
+    sm = LockStateMachine()
+    burst_run(c, sm, ["locked"])
+    c.published.clear()
+    burst_run(c, sm, ["unlocked", "unknown", "unknown"])
+    assert (CONFIRM_TOPIC, "rejected") in c.published
+    assert sm.confirmed == "locked"
 
 
 def fake_analyzer(reading="locked", orientation="horizontal"):

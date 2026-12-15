@@ -1,34 +1,34 @@
 from state import LockStateMachine
 
 
-def test_first_valid_reading_publishes_immediately():
+def test_first_valid_reading_is_a_candidate():
     sm = LockStateMachine()
-    assert sm.feed("locked") == "locked"
+    assert sm.observe("locked") == "locked"
+    assert sm.confirmed is None  # nothing is confirmed until commit
 
 
-def test_two_agreeing_readings_flip():
+def test_observing_same_as_confirmed_is_not_a_candidate():
     sm = LockStateMachine()
-    sm.feed("locked")
-    assert sm.feed("unlocked") is None
-    assert sm.feed("unlocked") == "unlocked"
+    sm.commit("locked")
+    assert sm.observe("locked") is None
 
 
-def test_single_divergent_reading_does_not_flip():
+def test_unknown_is_never_a_candidate():
     sm = LockStateMachine()
-    sm.feed("locked")
-    assert sm.feed("unlocked") is None
-    assert sm.feed("locked") is None
+    sm.commit("locked")
+    assert sm.observe("unknown") is None
+    fresh = LockStateMachine()
+    assert fresh.observe("unknown") is None
 
 
-def test_unknown_resets_streak():
+def test_commit_makes_the_state_confirmed():
     sm = LockStateMachine()
-    sm.feed("locked")
-    sm.feed("unlocked")
-    assert sm.feed("unknown") is None
-    assert sm.feed("unlocked") is None
-    assert sm.feed("unlocked") == "unlocked"
+    assert sm.commit("unlocked") == "unlocked"
+    assert sm.confirmed == "unlocked"
+    assert sm.observe("locked") == "locked"  # now a candidate change
 
 
-def test_unknown_never_publishes():
+def test_commit_rejects_invalid_readings():
     sm = LockStateMachine()
-    assert sm.feed("unknown") is None
+    assert sm.commit("unknown") is None
+    assert sm.confirmed is None

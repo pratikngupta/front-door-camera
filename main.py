@@ -24,6 +24,14 @@ SCORE_TOPIC = f"{DIAG_PREFIX}/score"
 MARGIN_TOPIC = f"{DIAG_PREFIX}/margin"
 INFERENCE_MS_TOPIC = f"{DIAG_PREFIX}/inference_ms"
 IMAGE_TOPIC = "front_door/lock/image"
+CONFIRM_TOPIC = f"{DIAG_PREFIX}/confirm"
+
+# Change confirmation: a candidate reading triggers a burst of extra
+# snapshots inside this window; the state change commits only when a
+# quorum of all frames (trigger + burst) agrees on it.
+CONFIRM_READINGS = 3
+CONFIRM_WINDOW_S = 10
+CONFIRM_QUORUM = 2
 
 AVAILABILITY = [
     {
@@ -142,6 +150,14 @@ def discovery_configs(prefix: str) -> list[tuple[str, str]]:
             },
         ),
         (
+            "front_door_lock_confirm",
+            {
+                "name": "Change Confirm",
+                "state_topic": CONFIRM_TOPIC,
+                "icon": "mdi:check-decagram",
+            },
+        ),
+        (
             "front_door_lock_inference_ms",
             {
                 "name": "Inference Time",
@@ -187,6 +203,7 @@ def run_check(
     *,
     fetcher=fetch_snapshot,
     analyzer=analyze,
+    sleeper=time.sleep,
 ) -> str:
     """One snapshot -> analyze -> publish; shared by the poll loop and the
     on-demand check button. Also publishes the diagnostic sensors and the
@@ -199,7 +216,6 @@ def run_check(
     img = normalize_size(img)  # camera quality changes must not break calibration
     diag = analyzer(img, roi)
     reading = diag["reading"]
-    new_state = sm.feed(reading)  # unknown resets the debounce streak
     client.publish(ORIENTATION_TOPIC, diag["orientation"], qos=1, retain=True)
     client.publish(SCORE_TOPIC, f"{diag['score']:.2f}", qos=1, retain=True)
     client.publish(MARGIN_TOPIC, f"{diag['margin']:.2f}", qos=1, retain=True)
@@ -212,15 +228,46 @@ def run_check(
     if reading == "unknown":
         client.publish(AVAIL_TOPIC, "offline", qos=1, retain=True)
         log.info("reading unknown -> unavailable")
-    else:
-        client.publish(AVAIL_TOPIC, "online", qos=1, retain=True)
-        # republish the current reading every cycle so a freshly created HA
+        return reading
+
+    candidate = sm.observe(reading)
+    if candidate is None:
+        # same as the confirmed state: republish it so a freshly created HA
         # entity (or one that missed a retained delivery) self-heals
+        client.publish(AVAIL_TOPIC, "online", qos=1, retain=True)
+        client.publish(STATE_TOPIC, sm.confirmed, qos=1, retain=True)
+        log.info("reading %s (no change)", reading)
+        return reading
+    if sm.confirmed is None:
+        sm.commit(reading)
+        client.publish(AVAIL_TOPIC, "online", qos=1, retain=True)
         client.publish(STATE_TOPIC, reading, qos=1, retain=True)
-        if new_state:
-            log.info("state -> %s", new_state)
-        else:
-            log.info("reading %s (no change)", reading)
+        log.info("state -> %s", reading)
+        return reading
+
+    # candidate change: confirm with a burst inside the window
+    votes = 1
+    for _ in range(CONFIRM_READINGS - 1):
+        sleeper(CONFIRM_WINDOW_S / (CONFIRM_READINGS - 1))
+        img2 = fetcher(snapshot_url)
+        burst_reading = "unknown"
+        if img2 is not None:
+            burst_reading = analyzer(normalize_size(img2), roi)["reading"]
+        if burst_reading == candidate:
+            votes += 1
+    client.publish(AVAIL_TOPIC, "online", qos=1, retain=True)
+    if votes >= CONFIRM_QUORUM:
+        sm.commit(candidate)
+        client.publish(STATE_TOPIC, candidate, qos=1, retain=True)
+        client.publish(CONFIRM_TOPIC, "confirmed", qos=1, retain=True)
+        log.info("state -> %s (burst %d/%d)", candidate, votes,
+                 CONFIRM_READINGS)
+    else:
+        # false positive: keep the confirmed state, republish it for HA
+        client.publish(STATE_TOPIC, sm.confirmed, qos=1, retain=True)
+        client.publish(CONFIRM_TOPIC, "rejected", qos=1, retain=True)
+        log.info("change to %s not confirmed (burst %d/%d)", candidate,
+                 votes, CONFIRM_READINGS)
     return reading
 
 
