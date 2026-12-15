@@ -9,6 +9,7 @@ import numpy as np
 import paho.mqtt.client as mqtt
 import requests
 
+from archive import save_event
 from config import get_env
 from detector import DEFAULT_ROI, _load_templates, analyze, normalize_size
 from state import LockStateMachine
@@ -195,6 +196,24 @@ def fetch_snapshot(url: str) -> np.ndarray | None:
         return None
 
 
+def _archive(archive_dir, event, before, candidate, after, votes, frames):
+    """Best-effort: an archive write must never kill the poll loop."""
+    if not archive_dir:
+        return
+    try:
+        save_event(
+            archive_dir,
+            event=event,
+            confirmed_before=before,
+            candidate=candidate,
+            confirmed_after=after,
+            votes=votes,
+            frames=frames,
+        )
+    except Exception as e:  # noqa: BLE001 — archiving is diagnostic only
+        log.warning("archive write failed: %s", e)
+
+
 def run_check(
     client,
     sm: LockStateMachine,
@@ -204,6 +223,7 @@ def run_check(
     fetcher=fetch_snapshot,
     analyzer=analyze,
     sleeper=time.sleep,
+    archive_dir: str | None = None,
 ) -> str:
     """One snapshot -> analyze -> publish; shared by the poll loop and the
     on-demand check button. Also publishes the diagnostic sensors and the
@@ -243,16 +263,23 @@ def run_check(
         client.publish(AVAIL_TOPIC, "online", qos=1, retain=True)
         client.publish(STATE_TOPIC, reading, qos=1, retain=True)
         log.info("state -> %s", reading)
+        _archive(archive_dir, "commit", None, reading, reading, 1,
+                 [("trigger", img, diag)])
         return reading
 
     # candidate change: confirm with a burst inside the window
+    before = sm.confirmed
     votes = 1
-    for _ in range(CONFIRM_READINGS - 1):
+    frames = [("trigger", img, diag)]
+    for k in range(CONFIRM_READINGS - 1):
         sleeper(CONFIRM_WINDOW_S / (CONFIRM_READINGS - 1))
         img2 = fetcher(snapshot_url)
         burst_reading = "unknown"
         if img2 is not None:
-            burst_reading = analyzer(normalize_size(img2), roi)["reading"]
+            img2 = normalize_size(img2)
+            diag2 = analyzer(img2, roi)
+            burst_reading = diag2["reading"]
+            frames.append((f"burst{k + 1}", img2, diag2))
         if burst_reading == candidate:
             votes += 1
     client.publish(AVAIL_TOPIC, "online", qos=1, retain=True)
@@ -262,12 +289,16 @@ def run_check(
         client.publish(CONFIRM_TOPIC, "confirmed", qos=1, retain=True)
         log.info("state -> %s (burst %d/%d)", candidate, votes,
                  CONFIRM_READINGS)
+        event = "commit"
     else:
         # false positive: keep the confirmed state, republish it for HA
         client.publish(STATE_TOPIC, sm.confirmed, qos=1, retain=True)
         client.publish(CONFIRM_TOPIC, "rejected", qos=1, retain=True)
         log.info("change to %s not confirmed (burst %d/%d)", candidate,
                  votes, CONFIRM_READINGS)
+        event = "reject"
+    _archive(archive_dir, event, before, candidate, sm.confirmed, votes,
+             frames)
     return reading
 
 
@@ -292,6 +323,7 @@ def main() -> None:
     prefix = get_env("MQTT_DISCOVERY_PREFIX", "homeassistant") or "homeassistant"
     poll = int(get_env("POLL_SECONDS", "60") or 60)
     roi = parse_roi(get_env("LOCK_ROI"))
+    archive_dir = get_env("ARCHIVE_DIR")
     user = get_env("MQTT_USER")
     password = get_env("MQTT_PASSWORD")
 
@@ -321,7 +353,7 @@ def main() -> None:
         payload = msg.payload.strip()
         if msg.topic == CHECK_TOPIC and payload == b"CHECK":
             log.info("on-demand check requested")
-            run_check(client, sm, snapshot_url, roi)
+            run_check(client, sm, snapshot_url, roi, archive_dir=archive_dir)
         elif msg.topic == COMMAND_TOPIC:
             # observation-only: we cannot actuate the lock, but confirm the
             # command with a fresh reading so HA never waits for a stale state
@@ -329,7 +361,7 @@ def main() -> None:
                 "lock command %r received; actuation unsupported, refreshing",
                 payload,
             )
-            run_check(client, sm, snapshot_url, roi)
+            run_check(client, sm, snapshot_url, roi, archive_dir=archive_dir)
 
     def on_log(_c, _u, level, buf):
         if level >= logging.WARNING:  # paho passes logging-level ints
@@ -339,19 +371,20 @@ def main() -> None:
     client.on_message = on_message
     client.on_log = on_log
     log.info(
-        "config: broker=%s port=%s url=%s poll=%ss roi=%s",
+        "config: broker=%s port=%s url=%s poll=%ss roi=%s archive=%s",
         broker,
         get_env("MQTT_PORT", "1883"),
         snapshot_url,
         poll,
         roi,
+        archive_dir or "off",
     )
     client.connect(broker, int(get_env("MQTT_PORT", "1883") or 1883), 60)
     client.loop_start()
 
     log.info("polling every %ss, roi=%s", poll, roi)
     while True:
-        run_check(client, sm, snapshot_url, roi)
+        run_check(client, sm, snapshot_url, roi, archive_dir=archive_dir)
         time.sleep(poll)
 
 

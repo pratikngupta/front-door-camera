@@ -268,6 +268,107 @@ def test_run_check_normalizes_snapshot_before_analyze():
     assert seen["shape"][:2] == (1080, 1920)
 
 
+def _archives(tmp_path):
+    import json
+
+    return [json.loads(p.read_text()) for p in sorted(tmp_path.glob("*.json"))]
+
+
+def _archived_run(c, sm, tmp_path, readings):
+    run_check(
+        c,
+        sm,
+        "unused",
+        (0, 0, 1, 1),
+        fetcher=lambda url: np.zeros((4, 4, 3), np.uint8),
+        analyzer=scripted_analyzer(readings),
+        sleeper=no_sleep,
+        archive_dir=str(tmp_path),
+    )
+
+
+def _clear(tmp_path):
+    for p in list(tmp_path.glob("*.json")) + list(tmp_path.glob("*.jpg")):
+        p.unlink()
+
+
+def test_archive_records_confirmed_change_with_all_frames(tmp_path):
+    c = FakeClient()
+    sm = LockStateMachine()
+    _archived_run(c, sm, tmp_path, ["locked"])  # initial commit
+    (initial,) = _archives(tmp_path)
+    assert initial["event"] == "commit"
+    assert initial["confirmed_before"] is None
+    assert len(initial["frames"]) == 1
+    _clear(tmp_path)
+
+    _archived_run(c, sm, tmp_path, ["unlocked", "unlocked", "unlocked"])
+    (a,) = _archives(tmp_path)
+    assert a["event"] == "commit"
+    assert a["confirmed_before"] == "locked"
+    assert a["candidate"] == "unlocked"
+    assert a["confirmed_after"] == "unlocked"
+    assert a["votes"] == 3
+    assert [f["tag"] for f in a["frames"]] == ["trigger", "burst1", "burst2"]
+    assert [f["reading"] for f in a["frames"]] == ["unlocked"] * 3
+    jpgs = sorted(tmp_path.glob("*.jpg"))
+    assert len(jpgs) == 3
+    for f in a["frames"]:
+        assert (tmp_path / f["file"]).exists()
+        for key in (
+            "score",
+            "score_h",
+            "score_v",
+            "margin",
+            "orientation",
+            "inference_ms",
+            "shape",
+        ):
+            assert key in f
+
+
+def test_archive_records_rejected_change(tmp_path):
+    c = FakeClient()
+    sm = LockStateMachine()
+    _archived_run(c, sm, tmp_path, ["locked"])
+    _clear(tmp_path)
+    _archived_run(c, sm, tmp_path, ["unlocked", "locked", "locked"])
+    (a,) = _archives(tmp_path)
+    assert a["event"] == "reject"
+    assert a["votes"] == 1
+    assert a["confirmed_after"] == "locked"
+    assert [f["reading"] for f in a["frames"]] == [
+        "unlocked",
+        "locked",
+        "locked",
+    ]
+
+
+def test_archive_keeps_unknown_burst_frames(tmp_path):
+    c = FakeClient()
+    sm = LockStateMachine()
+    _archived_run(c, sm, tmp_path, ["locked"])
+    _clear(tmp_path)
+    _archived_run(c, sm, tmp_path, ["unlocked", "unknown", "unknown"])
+    (a,) = _archives(tmp_path)
+    assert a["event"] == "reject"
+    assert [f["reading"] for f in a["frames"]] == [
+        "unlocked",
+        "unknown",
+        "unknown",
+    ]
+
+
+def test_archive_writes_nothing_when_state_is_unchanged(tmp_path):
+    c = FakeClient()
+    sm = LockStateMachine()
+    _archived_run(c, sm, tmp_path, ["locked"])
+    _clear(tmp_path)
+    _archived_run(c, sm, tmp_path, ["locked"])
+    assert _archives(tmp_path) == []
+    assert not list(tmp_path.glob("*.jpg"))
+
+
 def test_run_check_publishes_diagnostics_and_preview_image():
     c = FakeClient()
     run_check(
