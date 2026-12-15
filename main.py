@@ -10,7 +10,7 @@ import paho.mqtt.client as mqtt
 import requests
 
 from config import get_env
-from detector import DEFAULT_ROI, _load_templates, analyze
+from detector import DEFAULT_ROI, _load_templates, analyze, normalize_size
 from state import LockStateMachine
 
 STATE_TOPIC = "front_door/lock/state"
@@ -186,6 +186,7 @@ def run_check(
         client.publish(AVAIL_TOPIC, "offline", qos=1, retain=True)
         log.info("reading unknown -> unavailable")
         return "unknown"
+    img = normalize_size(img)  # camera quality changes must not break calibration
     diag = analyzer(img, roi)
     reading = diag["reading"]
     new_state = sm.feed(reading)  # unknown resets the debounce streak

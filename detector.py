@@ -20,6 +20,19 @@ MATCH_MIN = 0.5
 # sits at a calibrated position; searching the whole ROI lets bright window
 # mullions out-score the sticker, so the search is windowed to the lock.
 STICKER_WINDOW = (190, 55, 180, 120)
+# Resolution the ROI, templates and window are calibrated against. The
+# camera's quality setting can change (1080p -> 2K); frames arriving at a
+# different size are rescaled back to this before detection so the
+# calibration stays valid without re-extracting.
+CALIB_SIZE = (1920, 1080)
+
+
+def normalize_size(image: np.ndarray) -> np.ndarray:
+    """Rescale a frame to CALIB_SIZE; already-calibrated frames pass through."""
+    h, w = image.shape[:2]
+    if (w, h) == CALIB_SIZE:
+        return image
+    return cv2.resize(image, CALIB_SIZE, interpolation=cv2.INTER_AREA)
 
 _TEMPLATE_DIR = Path(__file__).resolve().parent / "image" / "templates"
 

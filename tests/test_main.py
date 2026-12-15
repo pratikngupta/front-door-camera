@@ -164,6 +164,26 @@ def test_run_check_publishes_state_when_analyzer_reports():
     assert (AVAIL_TOPIC, "online") in c.published
 
 
+def test_run_check_normalizes_snapshot_before_analyze():
+    # A 2K snapshot (camera quality changed) must reach the analyzer at the
+    # calibration resolution so ROI/template pixels stay valid.
+    seen = {}
+
+    def spy(img, roi):
+        seen["shape"] = img.shape
+        return fake_analyzer()(img, roi)
+
+    run_check(
+        FakeClient(),
+        LockStateMachine(),
+        "unused",
+        (0, 0, 1, 1),
+        fetcher=lambda url: np.zeros((1296, 2304, 3), np.uint8),
+        analyzer=spy,
+    )
+    assert seen["shape"][:2] == (1080, 1920)
+
+
 def test_run_check_publishes_diagnostics_and_preview_image():
     c = FakeClient()
     run_check(

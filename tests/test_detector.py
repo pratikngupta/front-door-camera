@@ -50,6 +50,30 @@ def test_blank_roi_reads_unknown():
     assert res["match_box"] is None
 
 
+def test_normalize_size_brings_2k_frames_back_to_calibration():
+    # The camera quality setting can change (1080p -> 2K) without any
+    # re-calibration; frames must be rescaled to the calibration size.
+    from detector import normalize_size
+
+    orig = cv2.imread("image/live-frame.jpg")
+    assert orig is not None
+    big = cv2.resize(orig, (2304, 1296))
+    assert normalize_size(big).shape[:2] == (1080, 1920)
+    assert normalize_size(orig).shape[:2] == (1080, 1920)
+
+
+def test_2k_snapshot_reads_same_as_1080p():
+    from detector import normalize_size
+
+    orig = cv2.imread("image/live-frame.jpg")
+    assert orig is not None
+    big = cv2.resize(orig, (2304, 1296))
+    a = analyze(orig, DEFAULT_ROI)
+    b = analyze(normalize_size(big), DEFAULT_ROI)
+    assert a["reading"] == b["reading"]
+    assert a["orientation"] == b["orientation"]
+
+
 def test_match_lands_on_housing_not_window_bands():
     # A whole-ROI search let bright window mullions out-score the sticker;
     # the search is windowed to the calibrated sticker region.
