@@ -16,6 +16,10 @@ import numpy as np
 
 DEFAULT_ROI = (620, 520, 460, 330)
 MATCH_MIN = 0.5
+# A confident reading also needs the winner to beat the runner-up by this
+# margin: glare or partial occlusion can push both templates' scores up
+# together, leaving a narrow (untrustworthy) winner.
+MARGIN_MIN = 0.05
 # Sticker search window in ROI coords. The camera is static and the sticker
 # sits at a calibrated position; searching the whole ROI lets bright window
 # mullions out-score the sticker, so the search is windowed to the lock.
@@ -34,6 +38,22 @@ def normalize_size(image: np.ndarray) -> np.ndarray:
         return image
     return cv2.resize(image, CALIB_SIZE, interpolation=cv2.INTER_AREA)
 
+
+def read_from_scores(sh: float, sv: float) -> tuple[str, str] | None:
+    """(orientation, reading) when the winner is strong and clear, else None.
+
+    Glare or occlusion pushes both templates' scores together, so a
+    confident reading also needs the winner to lead the runner-up by at
+    least MARGIN_MIN.
+    """
+    best, second = max(sh, sv), min(sh, sv)
+    if best < MATCH_MIN or best - second < MARGIN_MIN:
+        return None
+    if sv > sh:
+        return "vertical", "locked"
+    return "horizontal", "unlocked"
+
+
 _TEMPLATE_DIR = Path(__file__).resolve().parent / "image" / "templates"
 
 
@@ -50,7 +70,7 @@ def _load_templates():
 
 def analyze(img: np.ndarray, roi=DEFAULT_ROI) -> dict:
     """One snapshot -> {"reading", "orientation", "score", "score_h",
-    "score_v", "match_box", "inference_ms", "annotated"}."""
+    "score_v", "margin", "match_box", "inference_ms", "annotated"}."""
     t0 = time.perf_counter()
     x, y, w, h = roi
     crop = img[y:y + h, x:x + w]
@@ -60,6 +80,7 @@ def analyze(img: np.ndarray, roi=DEFAULT_ROI) -> dict:
         "score": 0.0,
         "score_h": 0.0,
         "score_v": 0.0,
+        "margin": 0.0,
         "match_box": None,
         "inference_ms": 0.0,
         "annotated": crop.copy(),
@@ -85,15 +106,17 @@ def analyze(img: np.ndarray, roi=DEFAULT_ROI) -> dict:
         cv2.matchTemplate(gray, tv, cv2.TM_CCOEFF_NORMED))
     result["score_h"], result["score_v"] = float(sh), float(sv)
     result["score"] = best = max(sh, sv)
+    result["margin"] = best - min(sh, sv)
 
-    if best >= MATCH_MIN:
-        vertical = sv >= sh
+    decided = read_from_scores(sh, sv)
+    if decided is not None:
+        vertical = sv > sh
         template = tv if vertical else th
         loc = sv_loc if vertical else sh_loc
         tw, thh = template.shape[1], template.shape[0]
         bx, by = int(loc[0]) + wx, int(loc[1]) + wy
-        result["orientation"] = "vertical" if vertical else "horizontal"
-        result["reading"] = "locked" if vertical else "unlocked"
+        result["orientation"] = decided[0]
+        result["reading"] = decided[1]
         result["match_box"] = (bx, by, tw, thh)
         vis = result["annotated"]
         cv2.rectangle(vis, (bx, by), (bx + tw, by + thh), (0, 255, 0), 2)

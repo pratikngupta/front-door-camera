@@ -50,6 +50,32 @@ def test_blank_roi_reads_unknown():
     assert res["match_box"] is None
 
 
+def test_read_from_scores_requires_clear_winner():
+    # A confident reading needs both a strong best score AND a margin over
+    # the runner-up; ambiguous frames (glare, occlusion) must go unknown.
+    from detector import read_from_scores
+
+    assert read_from_scores(1.0, 0.3) == ("horizontal", "unlocked")
+    assert read_from_scores(0.7, 1.0) == ("vertical", "locked")
+    assert read_from_scores(0.68, 0.65) is None  # margin too small
+    assert read_from_scores(0.4, 0.3) is None  # best below MATCH_MIN
+    assert read_from_scores(0.55, 0.55) is None  # tie
+
+
+def test_real_frames_keep_clear_margins():
+    # The margin rule must not demote any captured lighting condition.
+    for p, expect in (
+        ("image/unlocked-annoted.jpeg", "unlocked"),
+        ("image/close-annoted.jpeg", "locked"),
+        ("image/dusk-unlocked.jpg", "unlocked"),
+        ("image/night-frame.jpg", "unlocked"),
+        ("image/live-frame.jpg", "locked"),
+    ):
+        res = analyze(read_sample(p))
+        assert res["reading"] == expect, p
+        assert res["margin"] >= 0.05, p
+
+
 def test_normalize_size_brings_2k_frames_back_to_calibration():
     # The camera quality setting can change (1080p -> 2K) without any
     # re-calibration; frames must be rescaled to the calibration size.

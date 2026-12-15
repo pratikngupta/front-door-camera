@@ -21,6 +21,7 @@ COMMAND_TOPIC = "front_door/lock/set"
 DIAG_PREFIX = "front_door/lock/diag"
 ORIENTATION_TOPIC = f"{DIAG_PREFIX}/orientation"
 SCORE_TOPIC = f"{DIAG_PREFIX}/score"
+MARGIN_TOPIC = f"{DIAG_PREFIX}/margin"
 INFERENCE_MS_TOPIC = f"{DIAG_PREFIX}/inference_ms"
 IMAGE_TOPIC = "front_door/lock/image"
 
@@ -132,6 +133,15 @@ def discovery_configs(prefix: str) -> list[tuple[str, str]]:
             },
         ),
         (
+            "front_door_lock_match_margin",
+            {
+                "name": "Match Margin",
+                "state_topic": MARGIN_TOPIC,
+                "state_class": "measurement",
+                "icon": "mdi:chart-line",
+            },
+        ),
+        (
             "front_door_lock_inference_ms",
             {
                 "name": "Inference Time",
@@ -192,6 +202,7 @@ def run_check(
     new_state = sm.feed(reading)  # unknown resets the debounce streak
     client.publish(ORIENTATION_TOPIC, diag["orientation"], qos=1, retain=True)
     client.publish(SCORE_TOPIC, f"{diag['score']:.2f}", qos=1, retain=True)
+    client.publish(MARGIN_TOPIC, f"{diag['margin']:.2f}", qos=1, retain=True)
     client.publish(
         INFERENCE_MS_TOPIC, f"{diag['inference_ms']:.1f}", qos=1, retain=True
     )

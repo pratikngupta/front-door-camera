@@ -8,6 +8,7 @@ from main import (
     COMMAND_TOPIC,
     IMAGE_TOPIC,
     INFERENCE_MS_TOPIC,
+    MARGIN_TOPIC,
     ORIENTATION_TOPIC,
     SCORE_TOPIC,
     STATE_TOPIC,
@@ -76,6 +77,7 @@ def test_discovery_configs_include_diagnostic_sensors_and_preview_camera():
     for uid in (
         "front_door_lock_orientation",
         "front_door_lock_match_score",
+        "front_door_lock_match_margin",
         "front_door_lock_inference_ms",
     ):
         p = json.loads(cfgs[f"homeassistant/sensor/{uid}/config"])
@@ -142,6 +144,7 @@ def fake_analyzer(reading="locked", orientation="horizontal"):
             "score": 0.8,
             "score_h": 0.8,
             "score_v": 0.3,
+            "margin": 0.14,
             "match_box": (0, 0, 10, 10),
             "inference_ms": 1.23,
             "annotated": np.zeros((8, 8, 3), np.uint8),
@@ -197,5 +200,6 @@ def test_run_check_publishes_diagnostics_and_preview_image():
     assert (ORIENTATION_TOPIC, "vertical") in c.published
     assert (SCORE_TOPIC, "0.80") in c.published
     assert (INFERENCE_MS_TOPIC, "1.2") in c.published
+    assert (MARGIN_TOPIC, "0.14") in c.published
     images = [p for t, p in c.published if t == IMAGE_TOPIC]
     assert images and isinstance(images[0], (bytes, bytearray)) and len(images[0]) > 0
