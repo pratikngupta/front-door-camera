@@ -30,11 +30,15 @@ def test_dusk_unlocked_frame_is_not_misread_as_locked():
     assert analyze(read_sample("image/dusk-unlocked.jpg"))["reading"] == "unlocked"
 
 
-def test_night_frame_reads_unlocked():
-    # The blob heuristic misread this as locked; the door was unlocked.
+def test_night_frame_is_unknown_not_a_coincidence():
+    # The old wide search 'read' this unlocked via a false match on a bright
+    # plate-edge sliver at (303,93) that happened to agree with ground truth.
+    # At the true sticker position the night IR appearance matches the
+    # vertical template better, so a confident night reading is a lie; the
+    # position gate demotes it to unknown (unavailable) instead.
     res = analyze(read_sample("image/night-frame.jpg"))
-    assert res["reading"] == "unlocked"
-    assert res["orientation"] == "horizontal"
+    assert res["reading"] == "unknown"
+    assert res["match_box"] is None
 
 
 def test_brightness_invariance():
@@ -68,7 +72,6 @@ def test_real_frames_keep_clear_margins():
         ("image/unlocked-annoted.jpeg", "unlocked"),
         ("image/close-annoted.jpeg", "locked"),
         ("image/dusk-unlocked.jpg", "unlocked"),
-        ("image/night-frame.jpg", "unlocked"),
         ("image/live-frame.jpg", "locked"),
     ):
         res = analyze(read_sample(p))
@@ -104,12 +107,35 @@ def test_match_lands_on_housing_not_window_bands():
     # A whole-ROI search let bright window mullions out-score the sticker;
     # the search is windowed to the calibrated sticker region.
     for p in ("image/unlocked-annoted.jpeg", "image/close-annoted.jpeg",
-              "image/dusk-unlocked.jpg", "image/night-frame.jpg",
-              "image/live-frame.jpg"):
+              "image/dusk-unlocked.jpg", "image/live-frame.jpg"):
         res = analyze(read_sample(p))
         assert res["match_box"] is not None, p
         bx, by, _bw, _bh = res["match_box"]
         assert 230 <= bx <= 330 and 80 <= by <= 140, (p, res["match_box"])
+
+
+def test_occluded_frame_reads_unknown_not_false_unlocked():
+    # A person at the door hides the sticker; the wide search used to lock
+    # onto a bright plate-edge sliver and confirm 'unlocked' 3/3 while the
+    # door stayed locked. The winner is ~57px off the sticker, so the
+    # position gate must reject it.
+    from detector import normalize_size
+
+    res = analyze(normalize_size(read_sample(
+        "image/misreads/occluded-false-unlocked.jpg")))
+    assert res["reading"] == "unknown"
+    assert res["match_box"] is None
+
+
+def test_occluded_recovery_frame_still_reads_locked():
+    # Once the person steps away the sticker is visible again at the
+    # calibrated position and the locked reading must come back.
+    from detector import normalize_size
+
+    res = analyze(normalize_size(read_sample(
+        "image/misreads/occluded-recover-locked.jpg")))
+    assert res["reading"] == "locked"
+    assert res["match_box"] is not None
 
 
 def test_roi_smaller_than_templates_reads_unknown():

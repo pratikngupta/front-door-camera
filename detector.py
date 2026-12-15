@@ -24,6 +24,13 @@ MARGIN_MIN = 0.05
 # sits at a calibrated position; searching the whole ROI lets bright window
 # mullions out-score the sticker, so the search is windowed to the lock.
 STICKER_WINDOW = (190, 55, 180, 120)
+# The sticker never moves, only its orientation changes, so the winning
+# match must also land at the calibrated sticker centre. A person hiding
+# the sticker lets bright look-alikes (plate edge highlights) out-score it
+# and a confident wrong reading is worse than unknown; matches farther
+# than the tolerance from the anchor are rejected as look-alikes.
+STICKER_ANCHOR = (252, 109)  # ROI coords, measured from confirmed readings
+STICKER_ANCHOR_TOL = 30
 # Resolution the ROI, templates and window are calibrated against. The
 # camera's quality setting can change (1080p -> 2K); frames arriving at a
 # different size are rescaled back to this before detection so the
@@ -109,12 +116,20 @@ def analyze(img: np.ndarray, roi=DEFAULT_ROI) -> dict:
     result["margin"] = best - min(sh, sv)
 
     decided = read_from_scores(sh, sv)
+    winner = None
     if decided is not None:
         vertical = sv > sh
         template = tv if vertical else th
         loc = sv_loc if vertical else sh_loc
         tw, thh = template.shape[1], template.shape[0]
         bx, by = int(loc[0]) + wx, int(loc[1]) + wy
+        cx, cy = bx + tw / 2, by + thh / 2
+        if ((cx - STICKER_ANCHOR[0]) ** 2 + (cy - STICKER_ANCHOR[1]) ** 2
+                <= STICKER_ANCHOR_TOL ** 2):
+            winner = (decided, (bx, by, tw, thh))
+        # else: look-alike off the sticker (occlusion) -> unknown
+    if winner is not None:
+        decided, (bx, by, tw, thh) = winner
         result["orientation"] = decided[0]
         result["reading"] = decided[1]
         result["match_box"] = (bx, by, tw, thh)

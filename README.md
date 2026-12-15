@@ -8,10 +8,13 @@ How it works: a Tapo camera (snapshot endpoint via the Scrypted webhook URL)
 watches the door. A white sticker on the lock changes appearance with the
 door state. Each poll the service fetches the snapshot and compares it
 against two stored sticker patches — horizontal (unlocked) and vertical
-(locked) — by normalized cross-correlation, debounces (two agreeing
-readings), and publishes a retained `lock.front_door_lock` entity
-(locked / unlocked). If neither patch matches confidently (occlusion, camera
-moved), the entity shows *unavailable* instead of guessing.
+(locked) — by normalized cross-correlation. A state change only commits
+after a 3-frame burst quorum agrees; the winning match must also land at the
+calibrated sticker position (a person standing at the door hides the sticker
+and bright plate-edge highlights used to out-score it, which once confirmed
+a false `unlocked` while the door stayed locked). If nothing matches
+confidently and on-position (occlusion, night IR, camera moved), the entity
+shows *unavailable* instead of guessing.
 
 ## Run
 
@@ -55,6 +58,27 @@ it triggers an immediate snapshot check instead of waiting for the next poll.
 - `POLL_SECONDS` (default 60)
 - `LOCK_ROI` (default `620,520,460,330`) — x,y,w,h of the lock region at
   1920x1080; override if the camera moves
+- `ARCHIVE_DIR` — optional; when set, every state-change event is archived
+  for misread diagnosis (see below)
+
+## Misread archive
+
+Set `ARCHIVE_DIR` to capture the evidence behind every state change. For
+each `commit` (burst-confirmed change) and `reject` (candidate the burst
+refused) the service writes, into that directory:
+
+- one JPEG per frame involved — the trigger snapshot plus every burst frame,
+  exactly as the analyzer saw them (normalized to the calibration size);
+- one JSON sidecar (`<timestamp>-<event>-<candidate>.json`) with the event
+  type, confirmed state before/after, burst votes and, per frame: reading,
+  orientation, both template scores, margin, match box, inference time and
+  raw shape.
+
+That dataset can be replayed offline against new detector logic to find why
+a change misfired. In Docker, `docker-compose.yml` mounts `./archive` to
+`/app/archive`; set `ARCHIVE_DIR=/app/archive` in `.env` and run
+`sudo chown 65534 archive` once (the container runs as `nobody`). The
+directory is gitignored.
 
 Inline `# comments` after values are tolerated (compose `env_file` style).
 
