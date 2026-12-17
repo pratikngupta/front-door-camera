@@ -589,3 +589,24 @@ def test_mask_url_hides_webhook_token():
     )
     assert mask_url("https://example.org/x") == "https://example.org/***"
     assert mask_url("garbage") == "***"
+
+
+def test_log_banner_emits_framed_aligned_config_table(caplog):
+    # Startup logs should read like a framed banner: a title between rules and
+    # an aligned "Label : value" table, so a misconfig is spotable at a glance.
+    from main import _log_banner
+
+    with caplog.at_level(logging.INFO, logger="front_door_lock"):
+        _log_banner(
+            "FRONT DOOR LOCK SENSOR",
+            [("MQTT Broker", "host:1883"), ("A Longer Label", "v")],
+        )
+
+    lines = caplog.text.splitlines()
+    assert any("FRONT DOOR LOCK SENSOR" in ln for ln in lines)
+    assert any("=" * 10 in ln for ln in lines)  # the framing rules
+    rows = [ln for ln in lines if ": " in ln]
+    assert any("MQTT Broker" in ln and "host:1883" in ln for ln in rows)
+    assert any("A Longer Label" in ln and "v" in ln for ln in rows)
+    # the two rows align their colons in the same column
+    assert len({ln.index(":") for ln in rows}) == 1

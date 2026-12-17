@@ -447,10 +447,22 @@ def connect_with_retry(
             sleeper(retry_s)
 
 
+def _log_banner(title: str, rows: list[tuple[str, str]]) -> None:
+    """Framed startup banner with an aligned label : value config table."""
+    rule = "=" * 50
+    width = max(len(label) for label, _ in rows)
+    log.info(rule)
+    log.info("   %s", title)
+    log.info(rule)
+    for label, value in rows:
+        log.info("   %s: %s", f"{label:<{width}}", value)
+    log.info(rule)
+
+
 def main() -> None:
+    level = resolve_log_level(get_env("LOG_LEVEL"))
     logging.basicConfig(
-        level=resolve_log_level(get_env("LOG_LEVEL")),
-        format="%(asctime)s %(levelname)s %(message)s",
+        level=level, format="%(asctime)s %(levelname)s %(message)s"
     )
     broker = get_env("MQTT_BROKER")
     snapshot_url = get_env("SCRYPTED_WEBHOOK_URL")
@@ -464,7 +476,7 @@ def main() -> None:
     archive_dir = get_env("ARCHIVE_DIR")
     user = get_env("MQTT_USER")
     password = get_env("MQTT_PASSWORD")
-    client_id = get_env("MQTT_CLIENT_ID", "front-door-lock")
+    client_id = get_env("MQTT_CLIENT_ID") or "front-door-lock"
 
     # paho 2.x requires CallbackAPIVersion; its bundled stubs don't re-export it
     client = mqtt.Client(
@@ -483,12 +495,15 @@ def main() -> None:
                 "MQTT connection refused (reason %s); check broker/credentials", reason
             )
             return
+        log.info("Connected to MQTT broker (rc: Success)")
         for topic, payload in discovery_configs(prefix):
             _c.publish(topic, payload, qos=1, retain=True)
         _c.subscribe(CHECK_TOPIC, qos=1)
         _c.subscribe(COMMAND_TOPIC, qos=1)
         _c.publish(AVAIL_TOPIC, "online", qos=1, retain=True)
-        log.info("mqtt connected; discovery configs published")
+        log.info("[+] Published HA discovery: lock, camera, button, diagnostics")
+        log.info("[+] Subscribed to on-demand check + lock command topics")
+        log.info("Home Assistant MQTT discovery published.")
 
     def on_disconnect(_c, _u, _flags, reason, _p):
         # paho reconnects on its own (loop_forever); log the blip so docker
@@ -519,22 +534,34 @@ def main() -> None:
     client.on_message = on_message
     client.on_disconnect = on_disconnect
     client.on_log = on_log
+
+    _log_banner(
+        "FRONT DOOR LOCK SENSOR - HOME ASSISTANT BRIDGE",
+        [
+            ("MQTT Broker", f"{broker}:{port}"),
+            ("MQTT Client ID", client_id),
+            ("Camera Webhook", mask_url(snapshot_url)),
+            ("Discovery Prefix", prefix),
+            ("Lock ROI", ",".join(str(v) for v in roi)),
+            ("Poll Interval", f"{poll}s"),
+            ("Archive", archive_dir or "off"),
+            ("Log Level", logging.getLevelName(level)),
+        ],
+    )
+    user_hint = f" (user: {user})" if user else ""
     log.info(
-        "front-door lock sensor: broker=%s:%s client_id=%s discovery_prefix=%s "
-        "poll=%ss roi=%s snapshot=%s archive=%s",
+        "Connecting to MQTT broker at %s:%s as '%s'%s...",
         broker,
         port,
         client_id,
-        prefix,
-        poll,
-        roi,
-        mask_url(snapshot_url),
-        archive_dir or "off",
+        user_hint,
     )
     connect_with_retry(client, broker, port)
     client.loop_start()
 
-    log.info("poll loop started; checking every %ss", poll)
+    log.info("Starting lock state polling loop...")
+    log.info("   Poll Interval: %ss", poll)
+    log.info("   Press Ctrl+C to stop.")
     while True:
         with check_lock:
             safe_check(client, sm, snapshot_url, roi, archive_dir=archive_dir)
