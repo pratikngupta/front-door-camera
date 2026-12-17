@@ -22,6 +22,7 @@ from main import (
     mask_url,
     parse_poll_seconds,
     parse_roi,
+    parse_seconds,
     resolve_log_level,
     run_check,
     safe_check,
@@ -610,3 +611,14 @@ def test_log_banner_emits_framed_aligned_config_table(caplog):
     assert any("A Longer Label" in ln and "v" in ln for ln in rows)
     # the two rows align their colons in the same column
     assert len({ln.index(":") for ln in rows}) == 1
+
+
+def test_parse_seconds_valid_and_default():
+    assert parse_seconds("30", 60) == 30
+    assert parse_seconds(None, 5) == 5
+
+
+def test_parse_seconds_bad_or_zero_falls_back():
+    assert parse_seconds("abc", 20) == 20
+    assert parse_seconds("0", 20) == 1      # 1s floor
+    assert parse_seconds("-5", 20) == 1

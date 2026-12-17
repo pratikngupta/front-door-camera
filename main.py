@@ -70,21 +70,26 @@ def parse_roi(raw: str | None) -> tuple[int, int, int, int]:
         return DEFAULT_ROI
 
 
-def parse_poll_seconds(raw: str | None) -> int:
-    """POLL_SECONDS with fallback; the 1s floor keeps a 0 or negative value
-    from busy-looping the camera snapshot endpoint."""
-    default = 60
+def parse_seconds(raw: str | None, default: int, *, name: str = "value") -> int:
+    """Seconds-valued config with fallback to `default`; the 1s floor keeps a
+    0 or negative value from busy-looping the caller."""
     if not raw:
         return default
     try:
         value = int(raw)
     except (ValueError, TypeError):
-        log.warning("bad POLL_SECONDS %r, using %ds", raw, default)
+        log.warning("bad %s %r, using %ds", name, raw, default)
         return default
     if value < 1:
-        log.warning("POLL_SECONDS %d below 1s floor, using 1", value)
+        log.warning("%s %d below 1s floor, using 1", name, value)
         return 1
     return value
+
+
+def parse_poll_seconds(raw: str | None) -> int:
+    """POLL_SECONDS with fallback; the 1s floor keeps a 0 or negative value
+    from busy-looping the camera snapshot endpoint."""
+    return parse_seconds(raw, 60, name="POLL_SECONDS")
 
 
 def mask_url(url: str) -> str:
