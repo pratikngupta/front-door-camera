@@ -2,7 +2,7 @@ import logging
 
 import requests
 
-from door_sensor import get_door_state
+from door_sensor import DoorFusion, get_door_state
 
 
 def _patch_get(monkeypatch, *, status=200, body=None, raises=None):
@@ -58,3 +58,57 @@ def test_token_never_logged(monkeypatch, caplog):
     with caplog.at_level(logging.WARNING, logger="front_door_lock"):
         get_door_state("http://ha", "SEKRET", "binary_sensor.x")
     assert "SEKRET" not in caplog.text
+
+
+def _fusion(t, **kw):
+    return DoorFusion(
+        burst_interval_s=20, burst_duration_s=60, poll_s=60, now=lambda: t["now"], **kw
+    )
+
+
+def test_open_forces_unlock_and_skips_camera():
+    t = {"now": 0.0}
+    f = _fusion(t)
+    assert f.process("open") == (True, False)
+
+
+def test_first_closed_check_runs_immediately():
+    t = {"now": 0.0}
+    f = _fusion(t)
+    assert f.process("closed") == (False, True)
+
+
+def test_open_to_close_opens_burst_then_settles():
+    t = {"now": 0.0}
+    f = _fusion(t)
+    f.process("open")  # t=0 door open
+    t["now"] = 5
+    assert f.process("closed") == (False, True)  # just closed -> check now
+    t["now"] = 10
+    assert f.process("closed") == (False, False)  # within 20s burst interval
+    t["now"] = 25
+    assert f.process("closed") == (False, True)  # 20s after close -> due
+    t["now"] = 70
+    assert f.process("closed") == (False, False)  # past 60s window -> poll cadence (70-25=45 < 60)
+    t["now"] = 90
+    assert f.process("closed") == (False, True)  # 90-25=65 >= 60 -> due
+
+
+def test_transition_survives_ha_outage():
+    t = {"now": 0.0}
+    f = _fusion(t)
+    f.process("open")  # door open
+    t["now"] = 5
+    f.process(None)  # HA down; last known stays "open"
+    t["now"] = 10
+    assert f.process("closed") == (False, True)  # open->closed still detected
+
+
+def test_ha_down_uses_poll_cadence():
+    t = {"now": 0.0}
+    f = _fusion(t)
+    assert f.process("closed") == (False, True)  # first check
+    t["now"] = 30
+    assert f.process(None) == (False, False)  # 30-0 < 60 poll
+    t["now"] = 61
+    assert f.process(None) == (False, True)  # 61-0 >= 60
