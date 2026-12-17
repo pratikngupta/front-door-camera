@@ -32,7 +32,7 @@ def get_door_state(ha_url, token, entity_id, *, timeout=10):
         return None
     try:
         state = resp.json().get("state")
-    except ValueError:
+    except (ValueError, AttributeError):
         log.warning("door sensor read for %s returned a non-JSON body", entity_id)
         return None
     if state == "on":

@@ -43,6 +43,11 @@ def test_http_error_is_none(monkeypatch):
     assert get_door_state("http://ha", "tok", "binary_sensor.x") is None
 
 
+def test_non_object_json_body_is_none(monkeypatch):
+    _patch_get(monkeypatch, body=[1, 2])
+    assert get_door_state("http://ha", "tok", "binary_sensor.x") is None
+
+
 def test_network_error_is_none(monkeypatch):
     _patch_get(monkeypatch, raises=requests.ConnectionError("down"))
     assert get_door_state("http://ha", "tok", "binary_sensor.x") is None

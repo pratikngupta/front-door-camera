@@ -92,7 +92,9 @@ so a door event shorter than that interval between reads can be missed.
 
 ## Misread archive
 
-Set `ARCHIVE_DIR` to capture the evidence behind every state change. For
+Set `ARCHIVE_DIR` to capture the evidence behind every camera-confirmed
+state change; contact-sensor-forced `unlocked` commits are not archived
+because they have no camera frames. For
 each `commit` (burst-confirmed change), `reject` (candidate the burst
 refused) and `unavailable` (snapshot fetch failed or the reading was
 unknown) the service writes, into that directory:
@@ -109,8 +111,9 @@ unknown) the service writes, into that directory:
 That dataset can be replayed offline against new detector logic to find why
 a change misfired. In Docker, `docker-compose.yml` mounts `./archive` to
 `/app/archive`; set `ARCHIVE_DIR=/app/archive` in `.env` and run
-`sudo chown 65534 archive` once (the container runs as `nobody`). The
-directory is gitignored.
+`mkdir -p archive && sudo chown 1000:1000 archive` once — the uid must
+match the `user:` value in `docker-compose.yml` (currently `1000:1000`).
+The directory is gitignored.
 
 Inline `# comments` after values are tolerated (compose `env_file` style).
 
