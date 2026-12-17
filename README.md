@@ -50,6 +50,25 @@ The same discovery creates a **Check Lock Now** button
 (`button.front_door_lock_check`) under the *Front Door Lock* device: pressing
 it triggers an immediate snapshot check instead of waiting for the next poll.
 
+## Door contact sensor fusion
+
+An optional Home Assistant door contact sensor (`HA_URL`/`HA_TOKEN` plus
+`DOOR_SENSOR_ENTITY`) constrains and triggers the camera's lock detection:
+
+- **Door open ⇒ unlocked.** The contact sensor outranks the camera: while
+  the sensor reads open, the lock state commits as `unlocked` and camera
+  checks are suppressed.
+- **Door just closed ⇒ burst recheck.** After the sensor goes open →
+  closed, the lock is rechecked every `DOOR_BURST_INTERVAL_S` (default 20)
+  for `DOOR_BURST_DURATION_S` (default 60) seconds to settle
+  locked/unlocked; the normal `POLL_SECONDS` cadence resumes afterwards.
+- **HA unreachable ⇒ camera-only.** If HA is down, the entity is missing,
+  or `HA_URL`/`HA_TOKEN` are unset, the door sensor reads unknown and the
+  camera path alone decides (previous behavior).
+
+Polling limitation: the door is read every `DOOR_POLL_SECONDS` (default 5),
+so a door event shorter than that interval between reads can be missed.
+
 ## Configuration (env)
 
 - `MQTT_BROKER`, `MQTT_PORT`, `MQTT_USER`, `MQTT_PASSWORD`
@@ -62,6 +81,14 @@ it triggers an immediate snapshot check instead of waiting for the next poll.
   1920x1080; override if the camera moves
 - `ARCHIVE_DIR` — optional; when set, every state-change and unavailable
   event is archived for misread diagnosis (see below)
+- `HA_URL`, `HA_TOKEN` — Home Assistant REST API credentials for the door
+  contact sensor; when unset, the door sensor is disabled and the service
+  runs camera-only
+- `DOOR_SENSOR_ENTITY` (default `binary_sensor.hallway_front_door_door`) —
+  door contact sensor entity to read
+- `DOOR_POLL_SECONDS` (default 5) — door sensor read cadence
+- `DOOR_BURST_INTERVAL_S` (default 20) — post-close lock recheck cadence
+- `DOOR_BURST_DURATION_S` (default 60) — how long that burst window lasts
 
 ## Misread archive
 

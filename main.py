@@ -20,6 +20,7 @@ from detector import (
     analyze,
     normalize_size,
 )
+from door_sensor import DoorFusion, get_door_state
 from state import LockStateMachine
 
 STATE_TOPIC = "front_door/lock/state"
@@ -483,6 +484,16 @@ def main() -> None:
     password = get_env("MQTT_PASSWORD")
     client_id = get_env("MQTT_CLIENT_ID") or "front-door-lock"
 
+    ha_url = get_env("HA_URL")
+    ha_token = get_env("HA_TOKEN")
+    door_entity = get_env("DOOR_SENSOR_ENTITY") or "binary_sensor.hallway_front_door_door"
+    door_poll = parse_seconds(get_env("DOOR_POLL_SECONDS"), 5, name="DOOR_POLL_SECONDS")
+    burst_interval = parse_seconds(get_env("DOOR_BURST_INTERVAL_S"), 20, name="DOOR_BURST_INTERVAL_S")
+    burst_duration = parse_seconds(get_env("DOOR_BURST_DURATION_S"), 60, name="DOOR_BURST_DURATION_S")
+    if not ha_url or not ha_token:
+        log.warning("HA_URL/HA_TOKEN not set; door contact sensor disabled, camera-only mode")
+    fusion = DoorFusion(burst_interval_s=burst_interval, burst_duration_s=burst_duration, poll_s=poll)
+
     # paho 2.x requires CallbackAPIVersion; its bundled stubs don't re-export it
     client = mqtt.Client(
         mqtt.CallbackAPIVersion.VERSION2,  # pyright: ignore[reportPrivateImportUsage]
@@ -549,6 +560,7 @@ def main() -> None:
             ("Discovery Prefix", prefix),
             ("Lock ROI", ",".join(str(v) for v in roi)),
             ("Poll Interval", f"{poll}s"),
+            ("Door Sensor", door_entity if ha_url and ha_token else "disabled (no HA_URL/HA_TOKEN)"),
             ("Archive", archive_dir or "off"),
             ("Log Level", logging.getLevelName(level)),
         ],
@@ -565,12 +577,22 @@ def main() -> None:
     client.loop_start()
 
     log.info("Starting lock state polling loop...")
+    log.info("   Door Sensor: %s", door_entity if ha_url and ha_token else "disabled (camera-only)")
     log.info("   Poll Interval: %ss", poll)
     log.info("   Press Ctrl+C to stop.")
     while True:
-        with check_lock:
-            safe_check(client, sm, snapshot_url, roi, archive_dir=archive_dir)
-        time.sleep(poll)
+        door_state = get_door_state(ha_url, ha_token, door_entity) if ha_url and ha_token else None
+        force_unlock, camera_due = fusion.process(door_state)
+        if force_unlock:
+            with check_lock:
+                if sm.confirmed != "unlocked":
+                    sm.commit("unlocked")
+                    _publish_state(client, "unlocked")
+                    log.info("door open -> unlocked (contact sensor outranks camera)")
+        if camera_due:
+            with check_lock:
+                safe_check(client, sm, snapshot_url, roi, archive_dir=archive_dir)
+        time.sleep(door_poll)
 
 
 if __name__ == "__main__":
