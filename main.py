@@ -270,6 +270,27 @@ def _archive(archive_dir, event, before, candidate, after, votes, frames):
         log.warning("archive write failed: %s", e)
 
 
+def _record_unknown(client, sm: LockStateMachine) -> None:
+    """Debounce an unknown reading: offline at the streak threshold, else hold."""
+    if sm.record_unknown(UNKNOWN_OFFLINE_AFTER):
+        client.publish(AVAIL_TOPIC, "offline", qos=1, retain=True)
+        log.info("reading unknown -> unavailable")
+    else:
+        log.info(
+            "reading unknown (%d/%d before unavailable; holding %s)",
+            sm.unknown_streak,
+            UNKNOWN_OFFLINE_AFTER,
+            sm.confirmed,
+        )
+
+
+def _publish_state(client, state: str) -> None:
+    """Mark the entity online and publish its state, retained so a fresh
+    Home Assistant entity self-heals."""
+    client.publish(AVAIL_TOPIC, "online", qos=1, retain=True)
+    client.publish(STATE_TOPIC, state, qos=1, retain=True)
+
+
 def run_check(
     client,
     sm: LockStateMachine,
@@ -286,16 +307,7 @@ def run_check(
     annotated preview image so misreads can be eyeballed in HA."""
     img = fetcher(snapshot_url)
     if img is None:
-        if sm.record_unknown(UNKNOWN_OFFLINE_AFTER):
-            client.publish(AVAIL_TOPIC, "offline", qos=1, retain=True)
-            log.info("reading unknown -> unavailable")
-        else:
-            log.info(
-                "reading unknown (%d/%d before unavailable; holding %s)",
-                sm.unknown_streak,
-                UNKNOWN_OFFLINE_AFTER,
-                sm.confirmed,
-            )
+        _record_unknown(client, sm)
         _archive(archive_dir, "unavailable", sm.confirmed, None, sm.confirmed,
                  0, [])
         return "unknown"
@@ -312,16 +324,7 @@ def run_check(
     if ok:
         client.publish(IMAGE_TOPIC, buf.tobytes(), qos=1, retain=True)
     if reading == "unknown":
-        if sm.record_unknown(UNKNOWN_OFFLINE_AFTER):
-            client.publish(AVAIL_TOPIC, "offline", qos=1, retain=True)
-            log.info("reading unknown -> unavailable")
-        else:
-            log.info(
-                "reading unknown (%d/%d before unavailable; holding %s)",
-                sm.unknown_streak,
-                UNKNOWN_OFFLINE_AFTER,
-                sm.confirmed,
-            )
+        _record_unknown(client, sm)
         _archive(archive_dir, "unavailable", sm.confirmed, None, sm.confirmed,
                  0, [("trigger", img, diag)])
         return reading
@@ -330,14 +333,12 @@ def run_check(
     if candidate is None:
         # same as the confirmed state: republish it so a freshly created HA
         # entity (or one that missed a retained delivery) self-heals
-        client.publish(AVAIL_TOPIC, "online", qos=1, retain=True)
-        client.publish(STATE_TOPIC, sm.confirmed, qos=1, retain=True)
+        _publish_state(client, reading)
         log.info("reading %s (no change)", reading)
         return reading
     if sm.confirmed is None:
         sm.commit(reading)
-        client.publish(AVAIL_TOPIC, "online", qos=1, retain=True)
-        client.publish(STATE_TOPIC, reading, qos=1, retain=True)
+        _publish_state(client, reading)
         log.info("state -> %s", reading)
         _archive(archive_dir, "commit", None, reading, reading, 1,
                  [("trigger", img, diag)])
@@ -358,17 +359,16 @@ def run_check(
             frames.append((f"burst{k + 1}", img2, diag2))
         if burst_reading == candidate:
             votes += 1
-    client.publish(AVAIL_TOPIC, "online", qos=1, retain=True)
     if votes >= CONFIRM_QUORUM:
         sm.commit(candidate)
-        client.publish(STATE_TOPIC, candidate, qos=1, retain=True)
+        _publish_state(client, candidate)
         client.publish(CONFIRM_TOPIC, "confirmed", qos=1, retain=True)
         log.info("state -> %s (burst %d/%d)", candidate, votes,
                  CONFIRM_READINGS)
         event = "commit"
     else:
         # false positive: keep the confirmed state, republish it for HA
-        client.publish(STATE_TOPIC, sm.confirmed, qos=1, retain=True)
+        _publish_state(client, sm.confirmed)
         client.publish(CONFIRM_TOPIC, "rejected", qos=1, retain=True)
         log.info("change to %s not confirmed (burst %d/%d)", candidate,
                  votes, CONFIRM_READINGS)
@@ -499,8 +499,6 @@ def main() -> None:
         payload = msg.payload.strip()
         if msg.topic == CHECK_TOPIC and payload == b"CHECK":
             log.info("on-demand check requested")
-            with check_lock:
-                safe_check(client, sm, snapshot_url, roi, archive_dir=archive_dir)
         elif msg.topic == COMMAND_TOPIC:
             # observation-only: we cannot actuate the lock, but confirm the
             # command with a fresh reading so HA never waits for a stale state
@@ -508,8 +506,10 @@ def main() -> None:
                 "lock command %r received; actuation unsupported, refreshing",
                 payload,
             )
-            with check_lock:
-                safe_check(client, sm, snapshot_url, roi, archive_dir=archive_dir)
+        else:
+            return
+        with check_lock:
+            safe_check(client, sm, snapshot_url, roi, archive_dir=archive_dir)
 
     def on_log(_c, _u, level, buf):
         if level >= logging.WARNING:  # paho passes logging-level ints
