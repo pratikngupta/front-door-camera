@@ -56,6 +56,8 @@ it triggers an immediate snapshot check instead of waiting for the next poll.
 - `MQTT_DISCOVERY_PREFIX` (default `homeassistant`)
 - `SCRYPTED_WEBHOOK_URL` — camera snapshot endpoint (GET returns JPEG)
 - `POLL_SECONDS` (default 60)
+- `LOG_LEVEL` (default `INFO`) — log verbosity (`DEBUG`, `INFO`, …); an
+  unknown value falls back to INFO with a warning
 - `LOCK_ROI` (default `620,520,460,330`) — x,y,w,h of the lock region at
   1920x1080; override if the camera moves
 - `ARCHIVE_DIR` — optional; when set, every state-change and unavailable

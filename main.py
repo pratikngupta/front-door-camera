@@ -4,6 +4,7 @@ import json
 import logging
 import threading
 import time
+from urllib.parse import urlparse
 
 import cv2
 import numpy as np
@@ -12,7 +13,13 @@ import requests
 
 from archive import save_event
 from config import get_env
-from detector import DEFAULT_ROI, _load_templates, analyze, normalize_size
+from detector import (
+    _TEMPLATE_DIR,
+    DEFAULT_ROI,
+    _load_templates,
+    analyze,
+    normalize_size,
+)
 from state import LockStateMachine
 
 STATE_TOPIC = "front_door/lock/state"
@@ -37,6 +44,9 @@ CONFIRM_QUORUM = 2
 # Consecutive unknown/failed polls before marking a previously confirmed
 # entity offline (prevents brief walk-by occlusion from flapping HA).
 UNKNOWN_OFFLINE_AFTER = 2
+# Seconds between initial broker-connect retries at startup; once connected,
+# paho's loop thread reconnects on its own.
+BROKER_RETRY_S = 10
 
 AVAILABILITY = [
     {
@@ -58,6 +68,48 @@ def parse_roi(raw: str | None) -> tuple[int, int, int, int]:
     except (ValueError, TypeError):
         log.warning("bad LOCK_ROI %r, using default", raw)
         return DEFAULT_ROI
+
+
+def parse_poll_seconds(raw: str | None) -> int:
+    """POLL_SECONDS with fallback; the 1s floor keeps a 0 or negative value
+    from busy-looping the camera snapshot endpoint."""
+    default = 60
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except (ValueError, TypeError):
+        log.warning("bad POLL_SECONDS %r, using %ds", raw, default)
+        return default
+    if value < 1:
+        log.warning("POLL_SECONDS %d below 1s floor, using 1", value)
+        return 1
+    return value
+
+
+def mask_url(url: str) -> str:
+    """scheme://host[:port] with the path masked: the Scrypted webhook URL
+    carries a secret token that must not leak into docker logs."""
+    try:
+        parts = urlparse(url)
+        if parts.scheme and parts.netloc:
+            return f"{parts.scheme}://{parts.netloc}/***"
+    except ValueError:
+        pass
+    return "***"
+
+
+def resolve_log_level(raw: str | None) -> int:
+    """LOG_LEVEL name -> logging level int; missing or unknown falls back to
+    INFO so a typo can neither silence nor flood the logs."""
+    name = (raw or "").strip().upper()
+    if not name:
+        return logging.INFO
+    level = logging.getLevelNamesMapping().get(name)
+    if level is None:
+        log.warning("unknown LOG_LEVEL %r, using INFO", raw)
+        return logging.INFO
+    return level
 
 
 def discovery_payload() -> dict:
@@ -326,6 +378,39 @@ def run_check(
     return reading
 
 
+def safe_check(
+    client,
+    sm: LockStateMachine,
+    snapshot_url: str,
+    roi,
+    *,
+    fetcher=fetch_snapshot,
+    analyzer=analyze,
+    sleeper=time.sleep,
+    archive_dir: str | None = None,
+) -> str:
+    """run_check that never raises: the poll loop and paho's network thread
+    must survive a crash in fetch, analyze or publish. A crashed check counts
+    as unknown (the same debounce as a fetch failure) and the traceback lands
+    in the logs — the docker-log diagnostic for a recurring crash."""
+    try:
+        return run_check(
+            client,
+            sm,
+            snapshot_url,
+            roi,
+            fetcher=fetcher,
+            analyzer=analyzer,
+            sleeper=sleeper,
+            archive_dir=archive_dir,
+        )
+    except Exception:
+        log.exception("check crashed; confirmed state stays %s", sm.confirmed)
+        if sm.record_unknown(UNKNOWN_OFFLINE_AFTER):
+            client.publish(AVAIL_TOPIC, "offline", qos=1, retain=True)
+        return "unknown"
+
+
 def ensure_templates() -> None:
     """Fail at startup, not mid-poll, when the sticker templates are gone."""
     try:
@@ -333,11 +418,39 @@ def ensure_templates() -> None:
     except FileNotFoundError as e:
         log.error("%s", e)
         raise SystemExit(1) from e
+    log.info("sticker templates loaded from %s", _TEMPLATE_DIR)
+
+
+def connect_with_retry(
+    client,
+    broker: str,
+    port: int,
+    *,
+    retry_s: int = BROKER_RETRY_S,
+    sleeper=time.sleep,
+) -> None:
+    """Initial broker connect with retries: a broker that is briefly down when
+    the container starts must not kill the service into a docker restart
+    loop. Once connected, paho's loop thread reconnects on its own."""
+    while True:
+        try:
+            client.connect(broker, port, 60)
+            return
+        except Exception as e:  # noqa: BLE001 — any connect failure is retryable, not fatal
+            log.warning(
+                "broker %s:%s unreachable (%s); retrying in %ss",
+                broker,
+                port,
+                e,
+                retry_s,
+            )
+            sleeper(retry_s)
 
 
 def main() -> None:
     logging.basicConfig(
-        level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
+        level=resolve_log_level(get_env("LOG_LEVEL")),
+        format="%(asctime)s %(levelname)s %(message)s",
     )
     broker = get_env("MQTT_BROKER")
     snapshot_url = get_env("SCRYPTED_WEBHOOK_URL")
@@ -345,16 +458,18 @@ def main() -> None:
         raise SystemExit("MQTT_BROKER and SCRYPTED_WEBHOOK_URL are required")
     ensure_templates()
     prefix = get_env("MQTT_DISCOVERY_PREFIX", "homeassistant") or "homeassistant"
-    poll = int(get_env("POLL_SECONDS", "60") or 60)
+    poll = parse_poll_seconds(get_env("POLL_SECONDS"))
+    port = int(get_env("MQTT_PORT", "1883") or 1883)
     roi = parse_roi(get_env("LOCK_ROI"))
     archive_dir = get_env("ARCHIVE_DIR")
     user = get_env("MQTT_USER")
     password = get_env("MQTT_PASSWORD")
+    client_id = get_env("MQTT_CLIENT_ID", "front-door-lock")
 
     # paho 2.x requires CallbackAPIVersion; its bundled stubs don't re-export it
     client = mqtt.Client(
         mqtt.CallbackAPIVersion.VERSION2,  # pyright: ignore[reportPrivateImportUsage]
-        client_id=get_env("MQTT_CLIENT_ID", "front-door-lock"),
+        client_id=client_id,
     )
     client.will_set(AVAIL_TOPIC, payload="offline", qos=1, retain=True)
     if user:
@@ -373,13 +488,19 @@ def main() -> None:
         _c.subscribe(CHECK_TOPIC, qos=1)
         _c.subscribe(COMMAND_TOPIC, qos=1)
         _c.publish(AVAIL_TOPIC, "online", qos=1, retain=True)
+        log.info("mqtt connected; discovery configs published")
+
+    def on_disconnect(_c, _u, _flags, reason, _p):
+        # paho reconnects on its own (loop_forever); log the blip so docker
+        # logs show connectivity gaps instead of silence.
+        log.warning("mqtt disconnected (%s); reconnecting", reason)
 
     def on_message(_c, _u, msg):
         payload = msg.payload.strip()
         if msg.topic == CHECK_TOPIC and payload == b"CHECK":
             log.info("on-demand check requested")
             with check_lock:
-                run_check(client, sm, snapshot_url, roi, archive_dir=archive_dir)
+                safe_check(client, sm, snapshot_url, roi, archive_dir=archive_dir)
         elif msg.topic == COMMAND_TOPIC:
             # observation-only: we cannot actuate the lock, but confirm the
             # command with a fresh reading so HA never waits for a stale state
@@ -388,7 +509,7 @@ def main() -> None:
                 payload,
             )
             with check_lock:
-                run_check(client, sm, snapshot_url, roi, archive_dir=archive_dir)
+                safe_check(client, sm, snapshot_url, roi, archive_dir=archive_dir)
 
     def on_log(_c, _u, level, buf):
         if level >= logging.WARNING:  # paho passes logging-level ints
@@ -396,23 +517,27 @@ def main() -> None:
 
     client.on_connect = on_connect
     client.on_message = on_message
+    client.on_disconnect = on_disconnect
     client.on_log = on_log
     log.info(
-        "config: broker=%s port=%s url=%s poll=%ss roi=%s archive=%s",
+        "front-door lock sensor: broker=%s:%s client_id=%s discovery_prefix=%s "
+        "poll=%ss roi=%s snapshot=%s archive=%s",
         broker,
-        get_env("MQTT_PORT", "1883"),
-        snapshot_url,
+        port,
+        client_id,
+        prefix,
         poll,
         roi,
+        mask_url(snapshot_url),
         archive_dir or "off",
     )
-    client.connect(broker, int(get_env("MQTT_PORT", "1883") or 1883), 60)
+    connect_with_retry(client, broker, port)
     client.loop_start()
 
-    log.info("polling every %ss, roi=%s", poll, roi)
+    log.info("poll loop started; checking every %ss", poll)
     while True:
         with check_lock:
-            run_check(client, sm, snapshot_url, roi, archive_dir=archive_dir)
+            safe_check(client, sm, snapshot_url, roi, archive_dir=archive_dir)
         time.sleep(poll)
 
 

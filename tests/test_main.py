@@ -1,3 +1,5 @@
+import logging
+
 import numpy as np
 import pytest
 
@@ -14,10 +16,15 @@ from main import (
     SCORE_TOPIC,
     STATE_TOPIC,
     button_payload,
+    connect_with_retry,
     discovery_configs,
     discovery_payload,
+    mask_url,
+    parse_poll_seconds,
     parse_roi,
+    resolve_log_level,
     run_check,
+    safe_check,
 )
 from state import LockStateMachine
 
@@ -438,3 +445,147 @@ def test_run_check_publishes_diagnostics_and_preview_image():
     assert (MARGIN_TOPIC, "0.14") in c.published
     images = [p for t, p in c.published if t == IMAGE_TOPIC]
     assert images and isinstance(images[0], (bytes, bytearray)) and len(images[0]) > 0
+
+
+# --- crash guards: one bad frame must not kill the poll loop or the MQTT thread
+
+
+def boom_analyzer(img, roi):
+    raise RuntimeError("analyzer bug")
+
+
+def test_safe_check_swallows_analyzer_crash():
+    # With no confirmed state yet, a crashed check counts as unknown and the
+    # entity goes offline (mirrors the fetch-failure path).
+    c = FakeClient()
+    result = safe_check(
+        c,
+        LockStateMachine(),
+        "unused",
+        (0, 0, 1, 1),
+        fetcher=lambda url: np.zeros((4, 4, 3), np.uint8),
+        analyzer=boom_analyzer,
+        sleeper=no_sleep,
+    )
+    assert result == "unknown"
+    assert (AVAIL_TOPIC, "offline") in c.published
+
+
+def test_safe_check_crash_holds_confirmed_state_then_debounces_offline():
+    c = FakeClient()
+    sm = LockStateMachine()
+    sm.commit("locked")
+    c.published.clear()
+    for expect_offline in (False, True):
+        safe_check(
+            c,
+            sm,
+            "unused",
+            (0, 0, 1, 1),
+            fetcher=lambda url: np.zeros((4, 4, 3), np.uint8),
+            analyzer=boom_analyzer,
+            sleeper=no_sleep,
+        )
+        assert sm.confirmed == "locked"  # a crash never changes the state
+        assert ((AVAIL_TOPIC, "offline") in c.published) is expect_offline
+        c.published.clear()
+
+
+def test_safe_check_crash_mid_burst_keeps_confirmed_state():
+    # Crash on a burst frame after a candidate reading: the candidate must
+    # not advance, and the confirmed state survives.
+    c = FakeClient()
+    sm = LockStateMachine()
+    burst_run(c, sm, ["locked"])  # initial commit
+    c.published.clear()
+    calls = {"n": 0}
+
+    def crash_on_burst(img, roi):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return scripted_analyzer(["unlocked"])(img, roi)  # trigger
+        raise RuntimeError("burst frame crash")
+
+    result = safe_check(
+        c,
+        sm,
+        "unused",
+        (0, 0, 1, 1),
+        fetcher=lambda url: np.zeros((4, 4, 3), np.uint8),
+        analyzer=crash_on_burst,
+        sleeper=no_sleep,
+    )
+    assert result == "unknown"
+    assert sm.confirmed == "locked"
+    assert (CONFIRM_TOPIC, "confirmed") not in c.published
+    assert (STATE_TOPIC, "unlocked") not in c.published
+
+
+def test_safe_check_logs_the_crash_with_traceback(caplog):
+    # The traceback is the docker-log diagnostic for a recurring crash.
+    c = FakeClient()
+    with caplog.at_level(logging.ERROR, logger="front_door_lock"):
+        safe_check(
+            c,
+            LockStateMachine(),
+            "unused",
+            (0, 0, 1, 1),
+            fetcher=lambda url: np.zeros((4, 4, 3), np.uint8),
+            analyzer=boom_analyzer,
+            sleeper=no_sleep,
+        )
+    assert "check crashed" in caplog.text
+    assert "analyzer bug" in caplog.text
+
+
+# --- startup hardening helpers
+
+
+def test_connect_with_retry_retries_until_connected():
+    # A broker that is briefly down at container start must not kill the
+    # service: retry instead of raising out of main().
+    attempts = {"n": 0}
+    sleeps = []
+
+    class FlakyBroker:
+        def connect(self, host, port, keepalive):
+            attempts["n"] += 1
+            if attempts["n"] < 3:
+                raise ConnectionRefusedError("refused")
+
+    connect_with_retry(
+        FlakyBroker(), "broker", 1883, retry_s=5, sleeper=sleeps.append
+    )
+    assert attempts["n"] == 3
+    assert sleeps == [5, 5]
+
+
+def test_parse_poll_seconds_valid_and_default():
+    assert parse_poll_seconds("30") == 30
+    assert parse_poll_seconds(None) == 60
+
+
+def test_parse_poll_seconds_bad_or_zero_falls_back():
+    assert parse_poll_seconds("abc") == 60
+    # A 0 or negative interval would busy-loop the camera snapshot endpoint
+    assert parse_poll_seconds("0") == 1
+    assert parse_poll_seconds("-5") == 1
+
+
+def test_resolve_log_level_names_and_fallback():
+    assert resolve_log_level("DEBUG") == logging.DEBUG
+    assert resolve_log_level("info") == logging.INFO
+    assert resolve_log_level(None) == logging.INFO
+    assert resolve_log_level("") == logging.INFO
+    assert resolve_log_level("bogus") == logging.INFO
+
+
+def test_mask_url_hides_webhook_token():
+    # The Scrypted webhook URL carries a secret path token; docker logs must
+    # not leak it, but the host stays visible for debugging.
+    assert (
+        mask_url("http://scrypted.local:10200/api/v1/webhooks/SEKRET/snap")
+        == "http://scrypted.local:10200/***"
+    )
+    assert mask_url("https://example.org/x") == "https://example.org/***"
+    assert mask_url("garbage") == "***"
