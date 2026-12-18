@@ -122,3 +122,16 @@ Inline `# comments` after values are tolerated (compose `env_file` style).
 ```bash
 uv run pytest
 ```
+## Troubleshooting
+
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| Entity shows `unavailable` | Snapshot endpoint unreachable or camera moved | Check `SCRYPTED_WEBHOOK_URL`; re-calibrate `LOCK_ROI` if the camera moved |
+| Reads `unlocked` while door is locked | Sticker occluded by a person, or night IR | The 3-frame quorum and plate-edge scoring guard against this; if it persists, regenerate templates with `extract_templates.py` |
+| Low match score | Sticker tape replaced or faded | Regenerate templates: `uv run python extract_templates.py` |
+| Door contact sensor ignored | `HA_URL`/`HA_TOKEN` unset or entity missing | Set the HA credentials and verify `DOOR_SENSOR_ENTITY` exists |
+| Archive directory empty | `ARCHIVE_DIR` not set or wrong ownership | Set `ARCHIVE_DIR=/app/archive` and `chown 1000:1000 archive` |
+
+## License
+
+This project is provided for personal homelab use. See the repository for license details.
