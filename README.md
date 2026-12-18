@@ -76,9 +76,10 @@ snapshot (Scrypted webhook)
 When `ARCHIVE_DIR` is set, every state change, rejected candidate and
 unavailable event is archived as JPEG frames plus a JSON sidecar, so a misread
 can be replayed offline against new detector logic. A real example of an
-occluded frame that was correctly rejected:
+occluded frame that was correctly rejected, then recovered as locked once the
+burst recheck confirmed the sticker:
 
-![Occluded frame correctly rejected as unavailable](image/misreads/occluded-false-unlocked-annotated.jpg)
+![Occluded frame recovered as locked after the burst recheck](image/misreads/occluded-recover-locked-annotated.jpg)
 
 ### Regenerating templates
 
