@@ -16,6 +16,82 @@ a false `unlocked` while the door stayed locked). If nothing matches
 confidently and on-position (occlusion, night IR, camera moved), the entity
 shows *unavailable* instead of guessing.
 
+
+## How It Works (Technical)
+
+The detector is appearance-based template matching, not a luminance heuristic.
+A white sticker on the lock changes appearance between the locked and unlocked
+states (the sticker tape reads horizontal when unlocked, vertical when locked).
+
+![Front door with the lock region highlighted](image/unlocked-annoted.jpeg)
+
+Each poll the service:
+
+1. Fetches a JPEG snapshot from the camera's Scrypted webhook endpoint.
+2. Crops the calibrated lock region of interest (`LOCK_ROI`, x,y,w,h at
+   1920x1080).
+3. Runs `cv2.matchTemplate` of both committed sticker templates over the ROI
+   using normalized cross-correlation (`TM_CCOEFF_NORMED`).
+4. Scores both templates; the winner's orientation decides the reading
+   (horizontal wins → `unlocked`, vertical wins → `locked`).
+5. Commits the new state only after a 3-frame burst quorum agrees, and only
+   if the winning match lands at the calibrated sticker position.
+
+Normalized cross-correlation is invariant to exposure changes, so the same
+templates read correctly at day, dusk and night — the earlier luminance
+threshold heuristic misread night frames because the orientation step was the
+unreliable part.
+
+If nothing matches confidently (best score below `MATCH_MIN`, 0.5) or the
+match is off-position (occlusion, camera moved), the entity reports
+*unavailable* rather than guessing.
+
+### Detection pipeline
+
+```
+snapshot (Scrypted webhook)
+        |
+        v
+   grayscale ROI crop  (LOCK_ROI)
+        |
+        +--> matchTemplate sticker-horizontal  --> score_h
+        +--> matchTemplate sticker-vertical    --> score_v
+        |
+        v
+   winner = max(score_h, score_v)
+        |
+        +-- winner < 0.5  --------------> unknown (unavailable)
+        +-- horizontal wins ------------> unlocked candidate
+        +-- vertical wins --------------> locked candidate
+        |
+        v
+   3-frame burst quorum + on-position check
+        |
+        v
+   commit state -> MQTT lock entity
+```
+
+### Misread evidence
+
+When `ARCHIVE_DIR` is set, every state change, rejected candidate and
+unavailable event is archived as JPEG frames plus a JSON sidecar, so a misread
+can be replayed offline against new detector logic. A real example of an
+occluded frame that was correctly rejected:
+
+![Occluded frame correctly rejected as unavailable](image/misreads/occluded-false-unlocked-annotated.jpg)
+
+### Regenerating templates
+
+If the sticker tape is replaced, regenerate the committed patches from the
+annotated reference frames:
+
+```bash
+uv run python extract_templates.py
+```
+
+If the camera moves or the stream changes, re-calibrate `LOCK_ROI`; a frame
+that no longer fits the calibrated ROI reads unknown rather than guessing.
+
 ## Run
 
 On the Linux server:
