@@ -340,6 +340,8 @@ def load_calibration(path: Path | None, roi) -> Calibration:
     """Committed defaults unless a valid persisted calibration exists."""
     if path is None:
         return Calibration()
+    if not path.exists():
+        return Calibration()  # first run: no calibration saved yet
     try:
         origin = _valid_housing_origin(json.loads(path.read_text()).get("housing_origin"), roi)
     except Exception as e:  # noqa: BLE001 — a corrupt file must not block startup
