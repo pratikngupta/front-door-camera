@@ -6,6 +6,8 @@ import pytest
 from detector import DEFAULT_ROI
 from main import (
     AVAIL_TOPIC,
+    CALIBRATION_TOPIC,
+    CALIBRATE_TOPIC,
     CHECK_TOPIC,
     COMMAND_TOPIC,
     CONFIRM_TOPIC,
@@ -15,15 +17,21 @@ from main import (
     ORIENTATION_TOPIC,
     SCORE_TOPIC,
     STATE_TOPIC,
+    Calibration,
     button_payload,
+    calibrate_button_payload,
+    calibration_file,
     connect_with_retry,
     discovery_configs,
     discovery_payload,
+    load_calibration,
     mask_url,
     parse_poll_seconds,
     parse_roi,
     parse_seconds,
     resolve_log_level,
+    run_calibration,
+    save_calibration,
     run_check,
     safe_check,
 )
@@ -122,6 +130,76 @@ def test_button_payload_triggers_on_demand_check():
     assert p["payload_press"] == "CHECK"
     assert p["availability"][0]["topic"] == AVAIL_TOPIC
     assert p["device"]["identifiers"] == ["front_door_lock_sensor"]
+
+
+def test_calibrate_button_payload_and_discovery():
+    p = calibrate_button_payload()
+    assert p["command_topic"] == CALIBRATE_TOPIC == "front_door/lock/calibrate"
+    assert p["payload_press"] == "CALIBRATE"
+    assert p["availability"][0]["topic"] == AVAIL_TOPIC
+    cfgs = dict(discovery_configs("homeassistant"))
+    assert "homeassistant/button/front_door_lock_calibrate/config" in cfgs
+    assert "homeassistant/sensor/front_door_lock_calibration/config" in cfgs
+
+
+def _frame():
+    return np.zeros((1080, 1920, 3), np.uint8)
+
+
+def test_run_calibration_success_updates_and_persists(tmp_path):
+    c = FakeClient()
+    cal = Calibration()
+    path = calibration_file(str(tmp_path))
+    ok = run_calibration(
+        c, "unused", DEFAULT_ROI, cal,
+        fetcher=lambda url: _frame(),
+        calibrator=lambda img, roi: {
+            "housing_origin": (233, 149),
+            "sticker_anchor": (253, 176),
+            "housing_score": 0.88,
+            "reading": "unlocked",
+        },
+        calibration_path=path,
+    )
+    assert ok is True
+    assert cal.housing_origin == (233, 149)
+    assert cal.sticker_anchor == (253, 176)
+    assert (CALIBRATION_TOPIC, "success") in c.published
+    assert load_calibration(path, DEFAULT_ROI).housing_origin == (233, 149)
+
+
+def test_run_calibration_failure_keeps_previous_anchor():
+    c = FakeClient()
+    cal = Calibration()
+    assert run_calibration(
+        c, "unused", DEFAULT_ROI, cal,
+        fetcher=lambda url: _frame(),
+        calibrator=lambda img, roi: None,
+    ) is False
+    assert cal.housing_origin == (232, 82)
+    assert (CALIBRATION_TOPIC, "failed") in c.published
+
+
+def test_run_calibration_fetch_failure_keeps_anchor():
+    c = FakeClient()
+    cal = Calibration()
+    assert run_calibration(c, "unused", DEFAULT_ROI, cal, fetcher=lambda url: None) is False
+    assert cal.housing_origin == (232, 82)
+    assert (CALIBRATION_TOPIC, "failed") in c.published
+
+
+def test_load_calibration_rejects_corrupt_or_invalid(tmp_path):
+    path = tmp_path / "calibration.json"
+    assert load_calibration(None, DEFAULT_ROI).housing_origin == (232, 82)
+    assert load_calibration(path, DEFAULT_ROI).housing_origin == (232, 82)  # missing
+    path.write_text("not json")
+    assert load_calibration(path, DEFAULT_ROI).housing_origin == (232, 82)
+    path.write_text('{"housing_origin": [9999, 82]}')  # outside ROI
+    assert load_calibration(path, DEFAULT_ROI).housing_origin == (232, 82)
+    assert save_calibration(path, (233, 149)) is True
+    loaded = load_calibration(path, DEFAULT_ROI)
+    assert loaded.housing_origin == (233, 149)
+    assert loaded.sticker_anchor == (253, 176)
 
 
 def test_run_check_unknown_publishes_offline_only():

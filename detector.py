@@ -40,7 +40,11 @@ HOUSING_ANCHOR_OFFSET = (
     STICKER_ANCHOR[0] - HOUSING_ORIGIN[0],
     STICKER_ANCHOR[1] - HOUSING_ORIGIN[1],
 )
-HOUSING_SEARCH_PAD = (60, 50)
+# Vertical pad 80 (not 50): a camera unplug/tilt moved the housing 68px
+# down, just past the old pad, which made Stage 1 fail on every poll even
+# though the housing matched at 0.88 full-frame. The pad only widens the
+# search window; HOUSING_MATCH_MIN still gates the result.
+HOUSING_SEARCH_PAD = (60, 80)
 HOUSING_MATCH_MIN = 0.78
 # Deadbolt thumbturn play tilts the sticker by up to ~20 deg between lockings;
 # matching a small rotated template bank keeps correlation >0.90 across tilt.
@@ -133,11 +137,13 @@ def _locate_housing(
     crop_gray: np.ndarray,
     h_tmpl: np.ndarray,
     h_mask: np.ndarray | None,
+    housing_origin: tuple[int, int] = HOUSING_ORIGIN,
+    sticker_anchor: tuple[int, int] = STICKER_ANCHOR,
 ) -> tuple[float, tuple[int, int, int, int] | None, tuple[int, int]]:
-    """Locate the lock housing within HOUSING_SEARCH_PAD of HOUSING_ORIGIN.
+    """Locate the lock housing within HOUSING_SEARCH_PAD of housing_origin.
     Returns (score, housing_box, registered_sticker_anchor)."""
     hh, hw = h_tmpl.shape[:2]
-    hx0, hy0 = HOUSING_ORIGIN
+    hx0, hy0 = housing_origin
     px, py = HOUSING_SEARCH_PAD
     rx0 = max(0, hx0 - px)
     ry0 = max(0, hy0 - py)
@@ -145,7 +151,7 @@ def _locate_housing(
     ry1 = min(crop_gray.shape[0], hy0 + hh + py)
     region = crop_gray[ry0:ry1, rx0:rx1]
     if region.shape[0] < hh or region.shape[1] < hw:
-        return 0.0, None, STICKER_ANCHOR
+        return 0.0, None, sticker_anchor
     res = cv2.matchTemplate(region, h_tmpl, cv2.TM_CCOEFF_NORMED, mask=h_mask)
     res = np.nan_to_num(res, nan=-1.0, posinf=-1.0, neginf=-1.0)
     _, score, _, loc = cv2.minMaxLoc(res)
@@ -189,10 +195,19 @@ def _best_anchor_match(
     return max(0.0, best_score), best_box, best_std
 
 
-def analyze(img: np.ndarray, roi=DEFAULT_ROI) -> dict:
+def analyze(
+    img: np.ndarray,
+    roi=DEFAULT_ROI,
+    *,
+    housing_origin: tuple[int, int] | None = None,
+    sticker_anchor: tuple[int, int] | None = None,
+) -> dict:
     """One snapshot -> {"reading", "orientation", "score", "score_h",
     "score_v", "margin", "housing_score", "match_box", "inference_ms",
-    "annotated"}."""
+    "annotated"}.
+
+    housing_origin / sticker_anchor default to the committed calibration
+    and are overridden by a runtime re-calibration (see calibrate())."""
     t0 = time.perf_counter()
     x, y, w, h = roi
     crop = img[y:y + h, x:x + w]
@@ -217,10 +232,16 @@ def analyze(img: np.ndarray, roi=DEFAULT_ROI) -> dict:
     crop_gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
 
     # Stage 1: verify the lock housing is visible and register its position
-    anchor = STICKER_ANCHOR
+    anchor = sticker_anchor if sticker_anchor is not None else STICKER_ANCHOR
     h_tmpl, h_mask = _load_housing_template(_TEMPLATE_DIR)
     if h_tmpl is not None:
-        h_score, h_box, reg_anchor = _locate_housing(crop_gray, h_tmpl, h_mask)
+        h_score, h_box, reg_anchor = _locate_housing(
+            crop_gray,
+            h_tmpl,
+            h_mask,
+            housing_origin=housing_origin or HOUSING_ORIGIN,
+            sticker_anchor=anchor,
+        )
         result["housing_score"] = h_score
         if h_box is None or h_score < HOUSING_MATCH_MIN:
             # Housing occluded, door open, or camera shifted out of range.
@@ -271,3 +292,48 @@ def analyze(img: np.ndarray, roi=DEFAULT_ROI) -> dict:
                         (4, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 0), 1)
     result["inference_ms"] = (time.perf_counter() - t0) * 1000
     return result
+
+
+def calibrate(img: np.ndarray, roi=DEFAULT_ROI) -> dict | None:
+    """Re-find the housing anywhere in the frame and return a new
+    calibration, or None when the frame cannot be trusted.
+
+    Unlike analyze(), Stage 1 searches the whole frame instead of a pad
+    around the committed origin, so a camera bump / reboot that moved
+    the lock outside HOUSING_SEARCH_PAD still calibrates. The candidate
+    is only accepted when the housing clears HOUSING_MATCH_MIN, lies
+    fully inside the ROI, and Stage 2 then reads a real sticker at the
+    derived anchor — a spurious housing match must not move the anchor.
+    Returns {"housing_origin", "sticker_anchor", "housing_score",
+    "reading"} in ROI coordinates, or None."""
+    img = normalize_size(img)
+    x, y, w, h = roi
+    if img.shape[0] < y + h or img.shape[1] < x + w:
+        return None
+    h_tmpl, h_mask = _load_housing_template(_TEMPLATE_DIR)
+    if h_tmpl is None:
+        return None
+    hh, hw = h_tmpl.shape[:2]
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    res = cv2.matchTemplate(gray, h_tmpl, cv2.TM_CCOEFF_NORMED, mask=h_mask)
+    res = np.nan_to_num(res, nan=-1.0, posinf=-1.0, neginf=-1.0)
+    _, score, _, loc = cv2.minMaxLoc(res)
+    if score < HOUSING_MATCH_MIN:
+        return None
+    # The ROI crop is what analyze() searches; a housing outside it
+    # cannot be registered, so refuse rather than shift the ROI.
+    if not (x <= loc[0] and y <= loc[1]
+            and loc[0] + hw <= x + w and loc[1] + hh <= y + h):
+        return None
+    origin = (int(loc[0] - x), int(loc[1] - y))
+    anchor = (origin[0] + HOUSING_ANCHOR_OFFSET[0],
+              origin[1] + HOUSING_ANCHOR_OFFSET[1])
+    diag = analyze(img, roi, housing_origin=origin, sticker_anchor=anchor)
+    if diag["reading"] == "unknown":
+        return None
+    return {
+        "housing_origin": origin,
+        "sticker_anchor": anchor,
+        "housing_score": float(score),
+        "reading": diag["reading"],
+    }

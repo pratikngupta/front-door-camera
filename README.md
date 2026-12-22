@@ -127,6 +127,16 @@ The same discovery creates a **Check Lock Now** button
 (`button.front_door_lock_check`) under the *Front Door Lock* device: pressing
 it triggers an immediate snapshot check instead of waiting for the next poll.
 
+A **Calibrate Lock Position** button (`button.front_door_lock_calibrate`)
+re-aligns the detector after the camera is bumped or power-cycled: it
+searches the whole frame for the lock housing (not just the ±80px pad
+around the last position), re-anchors the sticker search, and only accepts
+the new position if the sticker then reads confidently. The result is
+persisted to `<ARCHIVE_DIR>/calibration.json` (when the archive is on) so
+restarts keep it, and the **Last Calibration** sensor reports
+`success`/`failed`. If calibration fails (housing outside the `LOCK_ROI` or not visible), the previous anchor is kept and the entity stays
+`unavailable` — re-aim the camera or widen `LOCK_ROI`.
+
 ## Door contact sensor fusion
 
 An optional Home Assistant door contact sensor (`HA_URL`/`HA_TOKEN` plus
@@ -203,7 +213,7 @@ uv run pytest
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| Entity shows `unavailable` | Snapshot endpoint unreachable or camera moved | Check `SCRYPTED_WEBHOOK_URL`; re-calibrate `LOCK_ROI` if the camera moved |
+| Entity shows `unavailable` | Snapshot endpoint unreachable or camera moved | Check `SCRYPTED_WEBHOOK_URL`; press **Calibrate Lock Position** — if that fails, re-aim the camera or re-calibrate `LOCK_ROI` |
 | Reads `unlocked` while door is locked | Sticker occluded by a person, or night IR | The 3-frame quorum and plate-edge scoring guard against this; if it persists, regenerate templates with `extract_templates.py` |
 | Low match score | Sticker tape replaced or faded | Regenerate templates: `uv run python extract_templates.py` |
 | Door contact sensor ignored | `HA_URL`/`HA_TOKEN` unset or entity missing | Set the HA credentials and verify `DOOR_SENSOR_ENTITY` exists |

@@ -2,7 +2,7 @@ import cv2
 import numpy as np
 import pytest
 
-from detector import DEFAULT_ROI, analyze
+from detector import DEFAULT_ROI, HOUSING_ORIGIN, analyze, calibrate
 
 
 def read_sample(path: str) -> np.ndarray:
@@ -40,6 +40,38 @@ def test_night_frame_reads_locked_at_anchor():
     assert res["match_box"] is not None
     assert res["score"] >= 0.85
     assert res["margin"] >= 0.30
+
+
+def test_shift_of_68px_is_within_widened_housing_pad():
+    # A camera unplug/tilt moved the housing 68px down, past the old
+    # +-50px pad: every poll went unknown despite a 0.88 housing match.
+    # The widened pad must still read at that shift.
+    for p, expect in (("image/live-frame.jpg", "locked"),
+                      ("image/dusk-unlocked.jpg", "unlocked")):
+        img = read_sample(p)
+        assert analyze(np.roll(img, 68, axis=0))["reading"] == expect
+        assert analyze(np.roll(img, -68, axis=0))["reading"] == expect
+
+
+def test_calibrate_relocates_shifted_camera():
+    img = read_sample("image/live-frame.jpg")
+    base = calibrate(img)
+    assert base is not None
+    assert base["housing_origin"] == HOUSING_ORIGIN == (232, 82)
+    assert base["reading"] == "locked"
+    shifted = calibrate(np.roll(img, 68, axis=0))
+    assert shifted is not None
+    assert shifted["housing_origin"] == (232, 150)
+    res = analyze(np.roll(img, 68, axis=0), DEFAULT_ROI,
+                  housing_origin=shifted["housing_origin"],
+                  sticker_anchor=shifted["sticker_anchor"])
+    assert res["reading"] == "locked"
+
+
+def test_calibrate_rejects_blank_and_out_of_roi_frames():
+    assert calibrate(np.zeros((1080, 1920, 3), np.uint8)) is None
+    # housing pushed above the ROI crop cannot be registered
+    assert calibrate(np.roll(read_sample("image/live-frame.jpg"), -100, axis=0)) is None
 
 
 def test_brightness_invariance():

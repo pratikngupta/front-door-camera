@@ -2,8 +2,10 @@
 
 import json
 import logging
+import os
 import threading
 import time
+from pathlib import Path
 from urllib.parse import urlparse
 
 import cv2
@@ -16,8 +18,13 @@ from config import get_env
 from detector import (
     _TEMPLATE_DIR,
     DEFAULT_ROI,
+    HOUSING_ANCHOR_OFFSET,
+    HOUSING_ORIGIN,
+    STICKER_ANCHOR,
+    _load_housing_template,
     _load_templates,
     analyze,
+    calibrate,
     normalize_size,
 )
 from door_sensor import DoorFusion, get_door_state
@@ -26,6 +33,7 @@ from state import LockStateMachine
 STATE_TOPIC = "front_door/lock/state"
 AVAIL_TOPIC = "front_door/lock/availability"
 CHECK_TOPIC = "front_door/lock/check"
+CALIBRATE_TOPIC = "front_door/lock/calibrate"
 COMMAND_TOPIC = "front_door/lock/set"
 
 DIAG_PREFIX = "front_door/lock/diag"
@@ -35,6 +43,7 @@ MARGIN_TOPIC = f"{DIAG_PREFIX}/margin"
 INFERENCE_MS_TOPIC = f"{DIAG_PREFIX}/inference_ms"
 IMAGE_TOPIC = "front_door/lock/image"
 CONFIRM_TOPIC = f"{DIAG_PREFIX}/confirm"
+CALIBRATION_TOPIC = f"{DIAG_PREFIX}/calibration"
 
 # Change confirmation: a candidate reading triggers a burst of extra
 # snapshots inside this window; the state change commits only when a
@@ -167,6 +176,18 @@ def button_payload() -> dict:
     }
 
 
+def calibrate_button_payload() -> dict:
+    return {
+        "name": "Calibrate Lock Position",
+        "unique_id": "front_door_lock_calibrate",
+        "command_topic": CALIBRATE_TOPIC,
+        "payload_press": "CALIBRATE",
+        "availability": AVAILABILITY,
+        "icon": "mdi:crosshairs-gps",
+        "device": device_block(),
+    }
+
+
 def discovery_configs(prefix: str) -> list[tuple[str, str]]:
     """Discovery topics to (re)publish on connect. The empty binary-sensor
     config is a tombstone that removes the stale entity from HA after the
@@ -174,6 +195,10 @@ def discovery_configs(prefix: str) -> list[tuple[str, str]]:
     cfgs = [
         (f"{prefix}/lock/front_door_lock/config", json.dumps(discovery_payload())),
         (f"{prefix}/button/front_door_lock_check/config", json.dumps(button_payload())),
+        (
+            f"{prefix}/button/front_door_lock_calibrate/config",
+            json.dumps(calibrate_button_payload()),
+        ),
         (
             f"{prefix}/camera/front_door_lock_preview/config",
             json.dumps(camera_payload()),
@@ -221,6 +246,14 @@ def discovery_configs(prefix: str) -> list[tuple[str, str]]:
             },
         ),
         (
+            "front_door_lock_calibration",
+            {
+                "name": "Last Calibration",
+                "state_topic": CALIBRATION_TOPIC,
+                "icon": "mdi:crosshairs-gps",
+            },
+        ),
+        (
             "front_door_lock_inference_ms",
             {
                 "name": "Inference Time",
@@ -246,6 +279,140 @@ def discovery_configs(prefix: str) -> list[tuple[str, str]]:
             )
         )
     return cfgs
+
+
+class Calibration:
+    """Runtime housing/sticker anchors (ROI coords).
+
+    Defaults to the committed calibration in detector.py; the Calibrate
+    button replaces them when the camera moves, and they are persisted
+    (see save_calibration) so a container restart keeps the new position
+    instead of reverting to a stale one."""
+
+    def __init__(self, housing_origin: tuple[int, int] = HOUSING_ORIGIN):
+        self.housing_origin = housing_origin
+        self.sticker_anchor = (
+            housing_origin[0] + HOUSING_ANCHOR_OFFSET[0],
+            housing_origin[1] + HOUSING_ANCHOR_OFFSET[1],
+        )
+
+    def detect(self, img, roi):
+        """analyzer-compatible (img, roi) -> diag, bound to this anchor."""
+        return analyze(
+            img,
+            roi,
+            housing_origin=self.housing_origin,
+            sticker_anchor=self.sticker_anchor,
+        )
+
+    def update(self, housing_origin: tuple[int, int]) -> None:
+        self.housing_origin = housing_origin
+        self.sticker_anchor = (
+            housing_origin[0] + HOUSING_ANCHOR_OFFSET[0],
+            housing_origin[1] + HOUSING_ANCHOR_OFFSET[1],
+        )
+
+
+def calibration_file(archive_dir: str | None) -> Path | None:
+    """Persisted calibration lives in the archive bind mount — the only
+    writable, restart-surviving path in the container. None when the
+    archive is off, in which case calibration is in-memory only."""
+    return Path(archive_dir) / "calibration.json" if archive_dir else None
+
+
+def _valid_housing_origin(value, roi) -> tuple[int, int] | None:
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        return None
+    if not all(isinstance(v, int) and not isinstance(v, bool) for v in value):
+        return None
+    origin = (value[0], value[1])
+    h_tmpl, _ = _load_housing_template(_TEMPLATE_DIR)
+    if h_tmpl is not None:
+        _, _, w, h = roi
+        if not (0 <= origin[0] and 0 <= origin[1]
+                and origin[0] + h_tmpl.shape[1] <= w
+                and origin[1] + h_tmpl.shape[0] <= h):
+            return None
+    return origin
+
+
+def load_calibration(path: Path | None, roi) -> Calibration:
+    """Committed defaults unless a valid persisted calibration exists."""
+    if path is None:
+        return Calibration()
+    try:
+        origin = _valid_housing_origin(json.loads(path.read_text()).get("housing_origin"), roi)
+    except Exception as e:  # noqa: BLE001 — a corrupt file must not block startup
+        log.warning("ignoring unreadable calibration %s: %s", path, e)
+        return Calibration()
+    if origin is None:
+        log.warning("ignoring invalid calibration %s", path)
+        return Calibration()
+    log.info("loaded calibration housing_origin=%s from %s", origin, path)
+    return Calibration(origin)
+
+
+def save_calibration(path: Path | None, housing_origin, *, housing_score=None, reading=None) -> bool:
+    """Atomically persist the calibration; best-effort, never raises."""
+    if path is None:
+        return False
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps({
+            "housing_origin": list(housing_origin),
+            "sticker_anchor": [
+                housing_origin[0] + HOUSING_ANCHOR_OFFSET[0],
+                housing_origin[1] + HOUSING_ANCHOR_OFFSET[1],
+            ],
+            "housing_score": housing_score,
+            "reading": reading,
+        }, indent=1))
+        os.replace(tmp, path)
+        return True
+    except Exception as e:  # noqa: BLE001 — in-memory calibration still applies
+        log.warning("calibration persist failed (%s); in-memory only", e)
+        return False
+
+
+def run_calibration(
+    client,
+    snapshot_url: str,
+    roi,
+    calibration: Calibration,
+    *,
+    fetcher=None,
+    calibrator=calibrate,
+    calibration_path: Path | None = None,
+) -> bool:
+    """One snapshot -> full-frame housing search -> new anchor, on success.
+    Returns True only when the new anchor was verified by a sticker read;
+    a failed calibration leaves the previous anchor untouched."""
+    img = (fetcher or fetch_snapshot)(snapshot_url)
+    if img is None:
+        client.publish(CALIBRATION_TOPIC, "failed", qos=1, retain=True)
+        log.warning("calibration failed: snapshot fetch failed")
+        return False
+    result = calibrator(normalize_size(img), roi)
+    if result is None:
+        client.publish(CALIBRATION_TOPIC, "failed", qos=1, retain=True)
+        log.warning("calibration failed: housing not found/confident in frame")
+        return False
+    old = calibration.housing_origin
+    calibration.update(result["housing_origin"])
+    save_calibration(
+        calibration_path,
+        calibration.housing_origin,
+        housing_score=result.get("housing_score"),
+        reading=result.get("reading"),
+    )
+    client.publish(CALIBRATION_TOPIC, "success", qos=1, retain=True)
+    log.info(
+        "calibrated housing_origin %s -> %s (housing %.2f, reading %s)",
+        old, calibration.housing_origin,
+        result.get("housing_score", 0.0), result.get("reading"),
+    )
+    return True
 
 
 def fetch_snapshot(url: str) -> np.ndarray | None:
@@ -503,6 +670,7 @@ def main() -> None:
     if user:
         client.username_pw_set(user, password or "")
     sm = LockStateMachine()
+    calibration = load_calibration(calibration_file(archive_dir), roi)
     check_lock = threading.Lock()
 
     def on_connect(_c, _u, _f, reason, _p):
@@ -515,10 +683,11 @@ def main() -> None:
         for topic, payload in discovery_configs(prefix):
             _c.publish(topic, payload, qos=1, retain=True)
         _c.subscribe(CHECK_TOPIC, qos=1)
+        _c.subscribe(CALIBRATE_TOPIC, qos=1)
         _c.subscribe(COMMAND_TOPIC, qos=1)
         _c.publish(AVAIL_TOPIC, "online", qos=1, retain=True)
-        log.info("[+] Published HA discovery: lock, camera, button, diagnostics")
-        log.info("[+] Subscribed to on-demand check + lock command topics")
+        log.info("[+] Published HA discovery: lock, camera, buttons, diagnostics")
+        log.info("[+] Subscribed to on-demand check + calibrate + lock command topics")
         log.info("Home Assistant MQTT discovery published.")
 
     def on_disconnect(_c, _u, _flags, reason, _p):
@@ -528,6 +697,22 @@ def main() -> None:
 
     def on_message(_c, _u, msg):
         payload = msg.payload.strip()
+        if msg.topic == CALIBRATE_TOPIC and payload == b"CALIBRATE":
+            log.info("calibration requested")
+            with check_lock:
+                if run_calibration(
+                    client,
+                    snapshot_url,
+                    roi,
+                    calibration,
+                    calibration_path=calibration_file(archive_dir),
+                ):
+                    # refresh with the new anchor so HA recovers at once
+                    safe_check(
+                        client, sm, snapshot_url, roi,
+                        analyzer=calibration.detect, archive_dir=archive_dir,
+                    )
+            return
         if msg.topic == CHECK_TOPIC and payload == b"CHECK":
             log.info("on-demand check requested")
         elif msg.topic == COMMAND_TOPIC:
@@ -540,7 +725,10 @@ def main() -> None:
         else:
             return
         with check_lock:
-            safe_check(client, sm, snapshot_url, roi, archive_dir=archive_dir)
+            safe_check(
+                client, sm, snapshot_url, roi,
+                analyzer=calibration.detect, archive_dir=archive_dir,
+            )
 
     def on_log(_c, _u, level, buf):
         if level >= logging.WARNING:  # paho passes logging-level ints
@@ -559,6 +747,7 @@ def main() -> None:
             ("Camera Webhook", mask_url(snapshot_url)),
             ("Discovery Prefix", prefix),
             ("Lock ROI", ",".join(str(v) for v in roi)),
+            ("Housing Origin", f"{calibration.housing_origin[0]},{calibration.housing_origin[1]}"),
             ("Poll Interval", f"{poll}s"),
             ("Door Sensor", door_entity if ha_url and ha_token else "disabled (no HA_URL/HA_TOKEN)"),
             ("Archive", archive_dir or "off"),
@@ -591,7 +780,10 @@ def main() -> None:
                     log.info("door open -> unlocked (contact sensor outranks camera)")
         if camera_due:
             with check_lock:
-                safe_check(client, sm, snapshot_url, roi, archive_dir=archive_dir)
+                safe_check(
+                    client, sm, snapshot_url, roi,
+                    analyzer=calibration.detect, archive_dir=archive_dir,
+                )
         time.sleep(door_poll)
 
 
