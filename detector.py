@@ -127,12 +127,6 @@ def _load_housing_template(
     return tmpl, mask
 
 
-def _load_templates():
-    h_bank, v_bank = _load_template_banks(_TEMPLATE_DIR)
-    zero_idx = ROTATION_ANGLES.index(0)
-    return h_bank[zero_idx], v_bank[zero_idx]
-
-
 def _locate_housing(
     crop_gray: np.ndarray,
     h_tmpl: np.ndarray,

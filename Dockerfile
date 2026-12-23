@@ -5,7 +5,8 @@ WORKDIR /app
 ENV PYTHONUNBUFFERED=1
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY *.py .
+# Runtime modules only; extract_templates.py is a dev tool, not shipped.
+COPY archive.py config.py detector.py door_sensor.py main.py state.py ./
 COPY image/templates/ image/templates/
 USER nobody
 CMD ["python", "main.py"]

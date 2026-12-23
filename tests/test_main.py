@@ -86,12 +86,14 @@ def test_discovery_payload_groups_entity_under_a_device():
     assert p["device"]["suggested_area"] == "Hallway"
 
 
-def test_discovery_configs_tombstone_old_binary_sensor():
+def test_discovery_configs_publish_core_entities():
     cfgs = dict(discovery_configs("homeassistant"))
     assert "homeassistant/lock/front_door_lock/config" in cfgs
     assert "homeassistant/button/front_door_lock_check/config" in cfgs
-    # empty payload removes the stale binary-sensor entity from HA
-    assert cfgs["homeassistant/binary_sensor/front_door_lock/config"] == ""
+    assert "homeassistant/button/front_door_lock_calibrate/config" in cfgs
+    assert "homeassistant/camera/front_door_lock_preview/config" in cfgs
+    # no tombstone (empty-payload) configs: retired entities are gone
+    assert not any(payload == "" for payload in cfgs.values())
 
 
 def test_discovery_configs_include_diagnostic_sensors_and_preview_camera():
@@ -115,18 +117,12 @@ def test_discovery_configs_include_diagnostic_sensors_and_preview_camera():
     assert score["state_topic"] == "front_door/lock/diag/score"
 
 
-def test_discovery_configs_tombstone_removed_pixel_sensors():
-    cfgs = dict(discovery_configs("homeassistant"))
-    # empty payloads remove the stale pixel-count entities from HA
-    assert cfgs["homeassistant/sensor/front_door_lock_sticker_px/config"] == ""
-    assert cfgs["homeassistant/sensor/front_door_lock_housing_px/config"] == ""
-
-
 def test_ensure_templates_exits_loudly(monkeypatch, tmp_path):
     import detector
     import main as main_module
 
     monkeypatch.setattr(detector, "_TEMPLATE_DIR", tmp_path)
+    monkeypatch.setattr(main_module, "_TEMPLATE_DIR", tmp_path)
     with pytest.raises(SystemExit):
         main_module.ensure_templates()
 

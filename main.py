@@ -20,9 +20,8 @@ from detector import (
     DEFAULT_ROI,
     HOUSING_ANCHOR_OFFSET,
     HOUSING_ORIGIN,
-    STICKER_ANCHOR,
     _load_housing_template,
-    _load_templates,
+    _load_template_banks,
     analyze,
     calibrate,
     normalize_size,
@@ -205,9 +204,7 @@ def calibrate_button_payload() -> dict:
 
 
 def discovery_configs(prefix: str) -> list[tuple[str, str]]:
-    """Discovery topics to (re)publish on connect. The empty binary-sensor
-    config is a tombstone that removes the stale entity from HA after the
-    binary-sensor -> lock platform switch."""
+    """Discovery topics to (re)publish on connect."""
     cfgs = [
         (f"{prefix}/lock/front_door_lock/config", json.dumps(discovery_payload())),
         (f"{prefix}/button/front_door_lock_check/config", json.dumps(button_payload())),
@@ -219,12 +216,6 @@ def discovery_configs(prefix: str) -> list[tuple[str, str]]:
             f"{prefix}/camera/front_door_lock_preview/config",
             json.dumps(camera_payload()),
         ),
-        # empty payload removes the stale binary-sensor entity from HA
-        (f"{prefix}/binary_sensor/front_door_lock/config", ""),
-        # empty payloads remove the stale pixel-count entities after the
-        # template-matching switch
-        (f"{prefix}/sensor/front_door_lock_sticker_px/config", ""),
-        (f"{prefix}/sensor/front_door_lock_housing_px/config", ""),
     ]
     for uid, extra in (
         (
@@ -715,7 +706,7 @@ def dismiss_notification(ha_url: str, token: str, *, poster=requests.post) -> bo
 def ensure_templates() -> None:
     """Fail at startup, not mid-poll, when the sticker templates are gone."""
     try:
-        _load_templates()
+        _load_template_banks(_TEMPLATE_DIR)
     except FileNotFoundError as e:
         log.error("%s", e)
         raise SystemExit(1) from e

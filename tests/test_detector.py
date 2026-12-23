@@ -102,9 +102,12 @@ def test_read_from_scores_requires_clear_winner():
 def test_low_contrast_wrinkle_is_rejected():
     # TM_CCOEFF_NORMED is variance-normalized; a faint 2-level imprint on a
     # uniform dark surface must still be rejected by the contrast floor.
-    from detector import DEFAULT_ROI, STICKER_ANCHOR, _load_templates
+    from detector import (
+        DEFAULT_ROI, ROTATION_ANGLES, STICKER_ANCHOR, _TEMPLATE_DIR,
+        _load_template_banks,
+    )
 
-    th, _ = _load_templates()
+    th = _load_template_banks(_TEMPLATE_DIR)[0][ROTATION_ANGLES.index(0)]
     frame = np.full((1080, 1920, 3), 20, np.uint8)
     x, y, _, _ = DEFAULT_ROI
     ax, ay = STICKER_ANCHOR

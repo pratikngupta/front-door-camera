@@ -42,9 +42,10 @@ templates read correctly at day, dusk and night — the earlier luminance
 threshold heuristic misread night frames because the orientation step was the
 unreliable part.
 
-If nothing matches confidently (best score below `MATCH_MIN`, 0.5) or the
-match is off-position (occlusion, camera moved), the entity reports
-*unavailable* rather than guessing.
+If nothing matches confidently (best score below `MATCH_MIN`, 0.70, or a
+margin under 0.20 over the runner-up) or the match is off-position
+(occlusion, camera moved), the entity reports *unavailable* rather than
+guessing.
 
 ### Detection pipeline
 
@@ -54,13 +55,16 @@ snapshot (Scrypted webhook)
         v
    grayscale ROI crop  (LOCK_ROI)
         |
-        +--> matchTemplate sticker-horizontal  --> score_h
-        +--> matchTemplate sticker-vertical    --> score_v
+        +--> Stage 1: locate lock housing (re-anchors search)
+        |
+        +--> Stage 2: rotated template banks
+        |        sticker-horizontal  --> score_h
+        |        sticker-vertical    --> score_v
         |
         v
    winner = max(score_h, score_v)
         |
-        +-- winner < 0.5  --------------> unknown (unavailable)
+        +-- winner < 0.70 or margin < 0.20 -> unknown (unavailable)
         +-- horizontal wins ------------> unlocked candidate
         +-- vertical wins --------------> locked candidate
         |
@@ -107,11 +111,10 @@ docker compose up -d --build
 With the MQTT integration pointed at the same broker, a **Front Door Lock**
 lock entity appears automatically via MQTT discovery, under a *Front Door
 Lock* device in the Hallway area. States: **locked** / **unlocked** /
-unavailable. (Upgrading from the old binary-sensor version removes
-`binary_sensor.front_door_locked` automatically via a discovery tombstone.)
+unavailable.
 
 The same device also carries diagnostics for spotting bad reads: **Orientation**,
-**Match Score** (0–1 correlation of the winning sticker template; below 0.5 the
+**Match Score** (0–1 correlation of the winning sticker template; below 0.70 the
 reading is unknown) and **Inference Time** sensors, plus a **Lock View** camera
 showing the annotated ROI — the matched sticker in green, the reading and both
 template scores in yellow — refreshed on every check, so a misread can be
