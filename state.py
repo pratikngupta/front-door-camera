@@ -28,6 +28,16 @@ class LockStateMachine:
         self.unknown_streak += 1
         return self.confirmed is None or self.unknown_streak >= offline_after
 
+    def restore(self, reading: str | None) -> str | None:
+        """Seed the confirmed state from persisted storage at startup, so
+        a restart holds the last known state through the unknown debounce
+        instead of going offline on the first bad frame."""
+        if reading in self.VALID:
+            self.confirmed = reading
+            self.unknown_streak = 0
+            return reading
+        return None
+
     def commit(self, reading: str) -> str | None:
         """Make the state confirmed; returns the reading, or None if invalid."""
         if reading not in self.VALID:

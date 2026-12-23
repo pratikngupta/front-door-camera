@@ -96,6 +96,22 @@ def parse_seconds(raw: str | None, default: int, *, name: str = "value") -> int:
     return value
 
 
+def parse_int(raw: str | None, default: int, *, name: str = "value") -> int:
+    """Positive-int config with fallback; non-positive falls back too, so a
+    0/negative threshold can never mean 'always fire'."""
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except (ValueError, TypeError):
+        log.warning("bad %s %r, using %d", name, raw, default)
+        return default
+    if value < 1:
+        log.warning("%s %d below 1 floor, using %d", name, value, default)
+        return default
+    return value
+
+
 def parse_poll_seconds(raw: str | None) -> int:
     """POLL_SECONDS with fallback; the 1s floor keeps a 0 or negative value
     from busy-looping the camera snapshot endpoint."""
@@ -459,11 +475,51 @@ def _record_unknown(client, sm: LockStateMachine) -> None:
         )
 
 
-def _publish_state(client, state: str) -> None:
+def state_file(archive_dir: str | None) -> Path | None:
+    """Persisted confirmed state, beside calibration.json in the archive
+    bind mount — the only writable, restart-surviving path. None when
+    the archive is off, in which case state is in-memory only."""
+    return Path(archive_dir) / "state.json" if archive_dir else None
+
+
+def load_state(path: Path | None) -> str | None:
+    """Last confirmed state, or None when missing/corrupt/invalid."""
+    if path is None or not path.exists():
+        return None
+    try:
+        state = json.loads(path.read_text()).get("state")
+    except Exception as e:  # noqa: BLE001 — a corrupt file must not block startup
+        log.warning("ignoring unreadable state %s: %s", path, e)
+        return None
+    if state not in LockStateMachine.VALID:
+        log.warning("ignoring invalid state %r in %s", state, path)
+        return None
+    return state
+
+
+def save_state(path: Path | None, state: str) -> bool:
+    """Atomically persist the confirmed state; best-effort, never raises."""
+    if path is None or state not in LockStateMachine.VALID:
+        return False
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps({"state": state, "ts": time.time()}, indent=1))
+        os.replace(tmp, path)
+        return True
+    except Exception as e:  # noqa: BLE001 — persistence must not break publishing
+        log.warning("state persist failed (%s); in-memory only", e)
+        return False
+
+
+def _publish_state(client, state: str, state_path: Path | None = None) -> None:
     """Mark the entity online and publish its state, retained so a fresh
-    Home Assistant entity self-heals."""
+    Home Assistant entity self-heals. Persists the confirmed state when
+    a state file is configured, so a restart restores it."""
     client.publish(AVAIL_TOPIC, "online", qos=1, retain=True)
     client.publish(STATE_TOPIC, state, qos=1, retain=True)
+    if state_path is not None:
+        save_state(state_path, state)
 
 
 def run_check(
@@ -476,6 +532,7 @@ def run_check(
     analyzer=analyze,
     sleeper=time.sleep,
     archive_dir: str | None = None,
+    state_path: Path | None = None,
 ) -> str:
     """One snapshot -> analyze -> publish; shared by the poll loop and the
     on-demand check button. Also publishes the diagnostic sensors and the
@@ -508,12 +565,12 @@ def run_check(
     if candidate is None:
         # same as the confirmed state: republish it so a freshly created HA
         # entity (or one that missed a retained delivery) self-heals
-        _publish_state(client, reading)
+        _publish_state(client, reading, state_path=state_path)
         log.info("reading %s (no change)", reading)
         return reading
     if sm.confirmed is None:
         sm.commit(reading)
-        _publish_state(client, reading)
+        _publish_state(client, reading, state_path=state_path)
         log.info("state -> %s", reading)
         _archive(archive_dir, "commit", None, reading, reading, 1,
                  [("trigger", img, diag)])
@@ -536,14 +593,14 @@ def run_check(
             votes += 1
     if votes >= CONFIRM_QUORUM:
         sm.commit(candidate)
-        _publish_state(client, candidate)
+        _publish_state(client, candidate, state_path=state_path)
         client.publish(CONFIRM_TOPIC, "confirmed", qos=1, retain=True)
         log.info("state -> %s (burst %d/%d)", candidate, votes,
                  CONFIRM_READINGS)
         event = "commit"
     else:
         # false positive: keep the confirmed state, republish it for HA
-        _publish_state(client, sm.confirmed)
+        _publish_state(client, sm.confirmed, state_path=state_path)
         client.publish(CONFIRM_TOPIC, "rejected", qos=1, retain=True)
         log.info("change to %s not confirmed (burst %d/%d)", candidate,
                  votes, CONFIRM_READINGS)
@@ -563,6 +620,7 @@ def safe_check(
     analyzer=analyze,
     sleeper=time.sleep,
     archive_dir: str | None = None,
+    state_path: Path | None = None,
 ) -> str:
     """run_check that never raises: the poll loop and paho's network thread
     must survive a crash in fetch, analyze or publish. A crashed check counts
@@ -578,12 +636,80 @@ def safe_check(
             analyzer=analyzer,
             sleeper=sleeper,
             archive_dir=archive_dir,
+            state_path=state_path,
         )
     except Exception:
         log.exception("check crashed; confirmed state stays %s", sm.confirmed)
         if sm.record_unknown(UNKNOWN_OFFLINE_AFTER):
             client.publish(AVAIL_TOPIC, "offline", qos=1, retain=True)
         return "unknown"
+
+
+class AutoCalibrator:
+    """Gate for self-healing: fire when consecutive unknown camera checks
+    reach the threshold and the cooldown since the last attempt elapsed.
+    The cooldown stops a persistently occluded / dark frame from
+    recalibrating every poll."""
+
+    def __init__(self, after_unknowns: int = 3, cooldown_s: int = 600):
+        self.after_unknowns = after_unknowns
+        self.cooldown_s = cooldown_s
+        self._last_attempt: float | None = None
+
+    def should_attempt(self, now: float, consecutive_unknowns: int) -> bool:
+        if consecutive_unknowns < self.after_unknowns:
+            return False
+        return self._last_attempt is None or now - self._last_attempt >= self.cooldown_s
+
+    def record_attempt(self, now: float) -> None:
+        self._last_attempt = now
+
+
+NOTIFY_MESSAGE_ID = "front_door_lock_unavailable"
+
+
+def _ha_post(ha_url: str, token: str, service: str, data: dict, *, poster) -> bool:
+    try:
+        resp = poster(
+            f"{ha_url.rstrip('/')}/api/services/{service}",
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            json=data,
+            timeout=10,
+        )
+        return getattr(resp, "status_code", 200) < 300
+    except Exception as e:  # noqa: BLE001 — notification must never break the poll loop
+        log.warning("HA notification %s failed: %s", service, e)
+        return False
+
+
+def notify_unavailable(ha_url: str, token: str, *, poster=requests.post) -> bool:
+    """Persistent HA notification that the lock has been unavailable."""
+    if not ha_url or not token:
+        return False
+    return _ha_post(
+        ha_url, token, "persistent_notification/create",
+        {
+            "message_id": NOTIFY_MESSAGE_ID,
+            "title": "Front Door Lock unavailable",
+            "message": (
+                "The front door lock camera has not produced a valid "
+                "reading for a while. Check the camera / press "
+                "Calibrate Lock Position."
+            ),
+        },
+        poster=poster,
+    )
+
+
+def dismiss_notification(ha_url: str, token: str, *, poster=requests.post) -> bool:
+    """Clear the unavailable notification once readings are valid again."""
+    if not ha_url or not token:
+        return False
+    return _ha_post(
+        ha_url, token, "persistent_notification/dismiss",
+        {"message_id": NOTIFY_MESSAGE_ID},
+        poster=poster,
+    )
 
 
 def ensure_templates() -> None:
@@ -661,6 +787,11 @@ def main() -> None:
     burst_duration = parse_seconds(get_env("DOOR_BURST_DURATION_S"), 60, name="DOOR_BURST_DURATION_S")
     if not ha_url or not ha_token:
         log.warning("HA_URL/HA_TOKEN not set; door contact sensor disabled, camera-only mode")
+    auto_cal_after = parse_int(get_env("AUTO_CALIBRATE_AFTER"), 3, name="AUTO_CALIBRATE_AFTER")
+    auto_cal_cooldown = parse_seconds(get_env("AUTO_CALIBRATE_COOLDOWN_S"), 600, name="AUTO_CALIBRATE_COOLDOWN_S")
+    notify_after_s = parse_seconds(get_env("NOTIFY_AFTER_S"), 600, name="NOTIFY_AFTER_S")
+    if not ha_url or not ha_token:
+        log.warning("HA_URL/HA_TOKEN not set; unavailable notification disabled")
     fusion = DoorFusion(burst_interval_s=burst_interval, burst_duration_s=burst_duration, poll_s=poll)
 
     # paho 2.x requires CallbackAPIVersion; its bundled stubs don't re-export it
@@ -672,7 +803,12 @@ def main() -> None:
     if user:
         client.username_pw_set(user, password or "")
     sm = LockStateMachine()
+    restored = load_state(state_file(archive_dir))
+    if restored:
+        sm.restore(restored)
+        log.info("restored confirmed state %s from %s", restored, state_file(archive_dir))
     calibration = load_calibration(calibration_file(archive_dir), roi)
+    auto_calibrator = AutoCalibrator(after_unknowns=auto_cal_after, cooldown_s=auto_cal_cooldown)
     check_lock = threading.Lock()
 
     def on_connect(_c, _u, _f, reason, _p):
@@ -713,6 +849,7 @@ def main() -> None:
                     safe_check(
                         client, sm, snapshot_url, roi,
                         analyzer=calibration.detect, archive_dir=archive_dir,
+                        state_path=state_file(archive_dir),
                     )
             return
         if msg.topic == CHECK_TOPIC and payload == b"CHECK":
@@ -730,6 +867,7 @@ def main() -> None:
             safe_check(
                 client, sm, snapshot_url, roi,
                 analyzer=calibration.detect, archive_dir=archive_dir,
+                state_path=state_file(archive_dir),
             )
 
     def on_log(_c, _u, level, buf):
@@ -750,6 +888,9 @@ def main() -> None:
             ("Discovery Prefix", prefix),
             ("Lock ROI", ",".join(str(v) for v in roi)),
             ("Housing Origin", f"{calibration.housing_origin[0]},{calibration.housing_origin[1]}"),
+            ("Restored State", restored or "none"),
+            ("Auto-Calibrate", f"after {auto_cal_after} unknowns, {auto_cal_cooldown}s cooldown"),
+            ("Notify After", f"{notify_after_s}s" if ha_url and ha_token else "disabled"),
             ("Poll Interval", f"{poll}s"),
             ("Door Sensor", door_entity if ha_url and ha_token else "disabled (no HA_URL/HA_TOKEN)"),
             ("Archive", archive_dir or "off"),
@@ -771,6 +912,9 @@ def main() -> None:
     log.info("   Door Sensor: %s", door_entity if ha_url and ha_token else "disabled (camera-only)")
     log.info("   Poll Interval: %ss", poll)
     log.info("   Press Ctrl+C to stop.")
+    consecutive_unknowns = 0
+    last_valid_ts = time.monotonic()
+    notified = False
     while True:
         door_state = get_door_state(ha_url, ha_token, door_entity) if ha_url and ha_token else None
         force_unlock, camera_due = fusion.process(door_state)
@@ -778,14 +922,44 @@ def main() -> None:
             with check_lock:
                 if sm.confirmed != "unlocked":
                     sm.commit("unlocked")
-                    _publish_state(client, "unlocked")
+                    _publish_state(client, "unlocked", state_path=state_file(archive_dir))
                     log.info("door open -> unlocked (contact sensor outranks camera)")
         if camera_due:
             with check_lock:
-                safe_check(
+                result = safe_check(
                     client, sm, snapshot_url, roi,
                     analyzer=calibration.detect, archive_dir=archive_dir,
+                    state_path=state_file(archive_dir),
                 )
+                if result == "unknown" and auto_calibrator.should_attempt(
+                    time.monotonic(), consecutive_unknowns + 1
+                ):
+                    auto_calibrator.record_attempt(time.monotonic())
+                    log.info("auto-calibrating after %d unknowns", consecutive_unknowns + 1)
+                    if run_calibration(
+                        client, snapshot_url, roi, calibration,
+                        calibration_path=calibration_file(archive_dir),
+                    ):
+                        result = safe_check(
+                            client, sm, snapshot_url, roi,
+                            analyzer=calibration.detect, archive_dir=archive_dir,
+                            state_path=state_file(archive_dir),
+                        )
+                if result == "unknown":
+                    consecutive_unknowns += 1
+                    if (
+                        not notified
+                        and ha_url and ha_token
+                        and time.monotonic() - last_valid_ts >= notify_after_s
+                        and notify_unavailable(ha_url, ha_token)
+                    ):
+                        notified = True
+                else:
+                    consecutive_unknowns = 0
+                    last_valid_ts = time.monotonic()
+                    if notified and ha_url and ha_token:
+                        notified = False
+                        dismiss_notification(ha_url, ha_token)
         time.sleep(door_poll)
 
 

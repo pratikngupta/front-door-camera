@@ -34,6 +34,16 @@ def test_commit_rejects_invalid_readings():
     assert sm.confirmed is None
 
 
+def test_restore_seeds_confirmed_state_after_restart():
+    sm = LockStateMachine()
+    assert sm.restore("locked") == "locked"
+    assert sm.confirmed == "locked"
+    # restored state debounces unknowns like a normal confirmed state
+    assert sm.record_unknown(offline_after=2) is False
+    assert sm.restore("jammed") is None
+    assert sm.confirmed == "locked"
+
+
 def test_unknown_streak_debounces_offline_after_confirmed():
     sm = LockStateMachine()
     # Before any confirmed state, unknown goes offline immediately

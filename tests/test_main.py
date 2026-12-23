@@ -34,6 +34,13 @@ from main import (
     save_calibration,
     run_check,
     safe_check,
+    AutoCalibrator,
+    dismiss_notification,
+    load_state,
+    notify_unavailable,
+    parse_int,
+    save_state,
+    state_file,
 )
 from state import LockStateMachine
 
@@ -144,6 +151,65 @@ def test_calibrate_button_payload_and_discovery():
 
 def _frame():
     return np.zeros((1080, 1920, 3), np.uint8)
+
+
+def test_parse_int_falls_back_on_bad_input():
+    assert parse_int("5", 3) == 5
+    assert parse_int("nope", 3) == 3
+    assert parse_int(None, 3) == 3
+    assert parse_int("0", 3) == 3  # non-positive falls back
+
+
+def test_auto_calibrator_fires_at_streak_and_respects_cooldown():
+    cal = AutoCalibrator(after_unknowns=3, cooldown_s=600)
+    assert cal.should_attempt(0, 2) is False
+    assert cal.should_attempt(0, 3) is True
+    cal.record_attempt(0)
+    assert cal.should_attempt(100, 5) is False  # still in cooldown
+    assert cal.should_attempt(600, 5) is True  # cooldown elapsed
+
+
+def test_state_save_load_roundtrip_and_invalid(tmp_path):
+    path = state_file(str(tmp_path))
+    assert path is not None and path.name == "state.json"
+    assert load_state(path) is None  # missing
+    assert load_state(None) is None
+    assert save_state(path, "locked") is True
+    assert load_state(path) == "locked"
+    path.write_text('{"state": "jammed"}')
+    assert load_state(path) is None  # invalid value
+    path.write_text("not json")
+    assert load_state(path) is None  # corrupt
+    assert save_state(path, "jammed") is False
+    assert save_state(None, "locked") is False
+
+
+def test_notify_unavailable_posts_and_dismisses():
+    calls = []
+
+    class Resp:
+        status_code = 200
+
+    def poster(url, headers=None, json=None, timeout=None):
+        calls.append((url, headers, json))
+        return Resp()
+
+    assert notify_unavailable("http://ha:8123/", "tok", poster=poster) is True
+    assert calls[0][0] == "http://ha:8123/api/services/persistent_notification/create"
+    assert calls[0][1]["Authorization"] == "Bearer tok"
+    assert calls[0][2]["message_id"] == "front_door_lock_unavailable"
+    assert dismiss_notification("http://ha:8123", "tok", poster=poster) is True
+    assert calls[1][0].endswith("/persistent_notification/dismiss")
+    assert notify_unavailable("", "tok", poster=poster) is False
+    assert notify_unavailable("http://ha", "", poster=poster) is False
+
+
+def test_notify_failure_is_best_effort():
+    def boom(*a, **k):
+        raise RuntimeError("ha down")
+
+    assert notify_unavailable("http://ha", "tok", poster=boom) is False
+    assert dismiss_notification("http://ha", "tok", poster=boom) is False
 
 
 def test_run_calibration_success_updates_and_persists(tmp_path):

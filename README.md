@@ -137,6 +137,14 @@ restarts keep it, and the **Last Calibration** sensor reports
 `success`/`failed`. If calibration fails (housing outside the `LOCK_ROI` or not visible), the previous anchor is kept and the entity stays
 `unavailable` — re-aim the camera or widen `LOCK_ROI`.
 
+Self-healing: after `AUTO_CALIBRATE_AFTER` (default 3) consecutive unknown
+camera polls, the service auto-calibrates on its own, at most once per
+`AUTO_CALIBRATE_COOLDOWN_S` (default 600s). The confirmed state is persisted
+to `<ARCHIVE_DIR>/state.json` and restored on restart, so a container restart
+holds the last known state instead of going `unavailable` immediately. If no
+valid reading appears for `NOTIFY_AFTER_S` (default 600s) and `HA_URL`/`HA_TOKEN`
+are set, a persistent HA notification is raised and dismissed on recovery.
+
 ## Door contact sensor fusion
 
 An optional Home Assistant door contact sensor (`HA_URL`/`HA_TOKEN` plus
